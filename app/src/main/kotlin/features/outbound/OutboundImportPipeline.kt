@@ -495,7 +495,7 @@ internal object MihomoYamlOutboundParser {
                     )
                     putIfTrue("global_padding", bool("global-padding"))
                     putIfTrue("authenticated_length", bool("authenticated-length"))
-                    putNotBlank("packet_encoding", stringOrEmpty("packet-encoding"))
+                    putPacketEncoding(stringOrEmpty("packet-encoding"))
                 }
                 "trojan" -> putNotBlank("password", stringOrEmpty("password"))
                 "hysteria" -> {
@@ -512,7 +512,7 @@ internal object MihomoYamlOutboundParser {
                     putNotBlank("uuid", stringOrEmpty("uuid"))
                     putNotBlank("encryption", stringOrEmpty("encryption"))
                     putNotBlank("flow", vlessFlowForEncryption(stringOrEmpty("encryption"), stringOrEmpty("flow")))
-                    putNotBlank("packet_encoding", stringOrEmpty("packet-encoding"))
+                    putPacketEncoding(stringOrEmpty("packet-encoding"))
                 }
                 "shadowtls" -> {
                     putPositive("version", intOrZero("version"))
@@ -1147,10 +1147,7 @@ private object ProxyUrlOutboundParser {
                         query.first("encryption", "scy").ifBlank { "auto" },
                     )
                     putPositive("alter_id", query.intOrZero("alterId", "alter-id", "aid"))
-                    putNotBlank(
-                        "packet_encoding",
-                        query.first("packetEncoding", "packet_encoding"),
-                    )
+                    putPacketEncoding(query.first("packetEncoding", "packet_encoding"))
                 }
                 "trojan" -> putNotBlank("password", authentication)
                 "hysteria" -> {
@@ -1166,7 +1163,7 @@ private object ProxyUrlOutboundParser {
                         "flow",
                         vlessFlowForEncryption(query.first("encryption"), query.first("flow")),
                     )
-                    putNotBlank("packet_encoding", query.first("packetEncoding", "packet_encoding"))
+                    putPacketEncoding(query.first("packetEncoding", "packet_encoding"), noneDisablesEncoding = true)
                 }
                 "shadowtls" -> {
                     putNotBlank("password", authentication)
@@ -2115,6 +2112,19 @@ private fun kotlinx.serialization.json.JsonObjectBuilder.putListable(
     values: List<String>,
 ) {
     if (values.isNotEmpty()) put(name, JsonArray(values.map(::JsonPrimitive)))
+}
+
+private fun kotlinx.serialization.json.JsonObjectBuilder.putPacketEncoding(
+    value: String,
+    noneDisablesEncoding: Boolean = false,
+) {
+    val encoding = value.trim()
+    if (!encoding.equals("none", ignoreCase = true)) {
+        putNotBlank("packet_encoding", encoding)
+    } else if (noneDisablesEncoding) {
+        // For native VLESS, omission defaults to XUDP; an empty string disables encapsulation.
+        put("packet_encoding", "")
+    }
 }
 
 private fun kotlinx.serialization.json.JsonObjectBuilder.putNotBlank(name: String, value: String) {

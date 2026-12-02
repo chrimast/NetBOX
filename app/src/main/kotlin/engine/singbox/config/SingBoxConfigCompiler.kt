@@ -501,6 +501,10 @@ internal fun compileOutbounds(root: JsonObject, appState: AppState): JsonArray {
                     outbound.groupId to JsonObject(
                         buildMap {
                             putAll(parsed)
+                            val packetEncoding = (parsed["packet_encoding"] as? JsonPrimitive)?.contentOrNull
+                            if (packetEncoding?.trim().equals("none", ignoreCase = true)) {
+                                remove("packet_encoding")
+                            }
                             put("type", JsonPrimitive(outbound.type))
                             put("tag", JsonPrimitive(outbound.tag))
                             outbound.inheritedGroupDetour(groupDetours[outbound.groupId].orEmpty(), parsed)
