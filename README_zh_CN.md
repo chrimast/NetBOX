@@ -16,7 +16,7 @@ Android sing-box GUI 客户端。
 | [chrimast/AndroidLibBoxLite](https://github.com/chrimast/AndroidLibBoxLite)（`feat/xhttp-overlay`） | [Asterisk4Magisk/AndroidLibBoxLite](https://github.com/Asterisk4Magisk/AndroidLibBoxLite) | 为 NetBOX 构建带 XHTTP、VLESS encryption 和 Reality 扩展的 `libbox.so` 与 ROOT CLI，两者使用同一份核心。 |
 | [chrimast/NetSBX](https://github.com/chrimast/NetSBX) | *不是 GitHub fork* | Magisk 姊妹产品（`id=NetSBX`）。共享 reF1nd 基础和客户端协议扩展，单独构建 `sing-box` 和 `netsbxctl`。 |
 
-构建 NetBOX 前，先在 AndroidLibBoxLite 的 NetBOX 源码上构建自定义 AAR，再放到 `app/libs/libbox.aar`。
+构建 NetBOX 前，先从[对应 NetBOX Release](https://github.com/chrimast/NetBOX/releases/tag/v1.2.2-netbox.2) 下载 `NetBOX-libbox-v1.15.0-alpha.15-reF1nd-netbox.aar`，保存为 `app/libs/libbox.aar`，并初始化项目 submodule。这个固定版本的 AAR 中，JNI 与 ROOT CLI 使用同一份定制内核；缺少 AAR 时构建会明确失败，不会静默换成原版内核。
 
 不要把 Magisk ELF 盖到 `libbox.so`，也不要把 AAR / `linux-arm64` 盖到 NetSBX 的 `bin/sing-box`。不要和 NetSBX 模块同时开 ROOT。
 

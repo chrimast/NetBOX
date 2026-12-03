@@ -16,7 +16,7 @@ Do **not** fork `reF1nd/sing-box`, `Leadaxe/sing-box-lx`, `Fanju6/NetProxy-Magis
 | [chrimast/AndroidLibBoxLite](https://github.com/chrimast/AndroidLibBoxLite) (`feat/xhttp-overlay`) | [Asterisk4Magisk/AndroidLibBoxLite](https://github.com/Asterisk4Magisk/AndroidLibBoxLite) | Builds `libbox.so` and the ROOT CLI on the same core with the XHTTP, VLESS encryption, and Reality client extensions. |
 | [chrimast/NetSBX](https://github.com/chrimast/NetSBX) | *(not a GitHub fork)* | Magisk sister product (`id=NetSBX`). Shares the reF1nd base and client protocol extensions, with separate `sing-box` and `netsbxctl` builds. |
 
-Before building NetBOX, build the custom AAR from the NetBOX sources in AndroidLibBoxLite and place it at `app/libs/libbox.aar`.
+Before building NetBOX, download `NetBOX-libbox-v1.15.0-alpha.15-reF1nd-netbox.aar` from the [matching NetBOX release](https://github.com/chrimast/NetBOX/releases/tag/v1.2.2-netbox.2), save it as `app/libs/libbox.aar`, and initialize the project submodules. This versioned artifact includes the NetBOX JNI and ROOT CLI from the same overlaid core. The build fails rather than silently using a stock AAR when it is missing.
 
 Do not copy a Magisk ELF onto `libbox.so`, or an AAR / `linux-arm64` binary onto NetSBX `bin/sing-box`. Do not run NetBOX/NG ROOT together with the NetSBX module.
 
