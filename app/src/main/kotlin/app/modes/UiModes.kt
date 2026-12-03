@@ -25,3 +25,10 @@ const val LanguageModeSystem = 0
 const val LanguageModeEnglish = 1
 const val LanguageModeSimplifiedChinese = 2
 
+const val MainSwitchLocationNavigationBar = 0
+const val MainSwitchLocationHomeCard = 1
+
+fun normalizeMainSwitchLocation(value: Int): Int = when (value) {
+    MainSwitchLocationNavigationBar, MainSwitchLocationHomeCard -> value
+    else -> MainSwitchLocationNavigationBar
+}

@@ -102,6 +102,11 @@ internal fun settingsTopLevelSearchItems(
         ),
         SettingsSearchItem(
             SettingsSectionId.Apps,
+            stringResource(R.string.settings_main_switch_location),
+            optionText = mainSwitchLocationOptions(),
+        ),
+        SettingsSearchItem(
+            SettingsSectionId.Apps,
             stringResource(R.string.settings_auto_hide_navigation_bar),
             stringResource(R.string.settings_auto_hide_navigation_bar_summary),
         ),
@@ -194,6 +199,11 @@ internal fun settingsTopLevelSearchItems(
             SettingsSectionId.Vpn,
             stringResource(R.string.settings_traffic_stats_notification),
             stringResource(R.string.settings_traffic_stats_notification_summary),
+        ),
+        SettingsSearchItem(
+            SettingsSectionId.Vpn,
+            stringResource(R.string.settings_vpn_bypass_private_addresses),
+            stringResource(R.string.settings_vpn_bypass_private_addresses_summary),
         ),
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             SettingsSearchItem(

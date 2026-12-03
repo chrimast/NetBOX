@@ -464,6 +464,10 @@
     <string name="outbound_choice_with_group">%1$s（%2$s）</string>
     <string name="outbound_choice_with_type">%1$s（%2$s）</string>
     <string name="outbound_editor_field_required">%1$s不能为空</string>
+    <string name="outbound_editor_http_path_host_conflict">请求路径与 Host 请求头只能设置其中一个。</string>
+    <string name="outbound_editor_http_version_auto">自动</string>
+    <string name="outbound_editor_http_version_path_or_host_conflict">设置请求路径或 Host 请求头时必须使用 HTTP/1.1。</string>
+    <string name="outbound_editor_http_version_requires_tls">当前 HTTP 版本设置要求启用 TLS。</string>
     <string name="outbound_editor_integer_invalid">%1$s必须是整数</string>
     <string name="outbound_editor_key">名称</string>
     <string name="outbound_editor_key_value_empty">暂无条目</string>
@@ -478,6 +482,7 @@
     <string name="outbound_editor_section_multiplex_summary">让多个数据流复用同一条连接</string>
     <string name="outbound_editor_section_protocol">协议</string>
     <string name="outbound_editor_section_protocol_summary">所选代理协议的专属选项</string>
+    <string name="outbound_editor_section_http2_summary">HTTP/2 超时、保活与流量控制选项</string>
     <string name="outbound_editor_section_quic">QUIC</string>
     <string name="outbound_editor_section_quic_summary">通用 QUIC 连接选项</string>
     <string name="outbound_editor_section_server">服务器</string>
@@ -560,6 +565,8 @@
     <string name="outbound_field_host_key_algorithms">主机密钥算法</string>
     <string name="outbound_field_host_keys">主机密钥</string>
     <string name="outbound_field_http_method">HTTP 方法</string>
+    <string name="outbound_field_http_version">HTTP 版本</string>
+    <string name="outbound_field_http_disable_version_fallback">禁用版本回退</string>
     <string name="outbound_field_idle_session_check_interval">空闲会话检查间隔</string>
     <string name="outbound_field_idle_session_timeout">空闲会话超时</string>
     <string name="outbound_field_idle_timeout">空闲超时</string>
@@ -567,6 +574,7 @@
     <string name="outbound_field_insecure_concurrency">非安全并发连接数</string>
     <string name="outbound_field_ipv4_bind_address">IPv4 绑定地址</string>
     <string name="outbound_field_ipv6_bind_address">IPv6 绑定地址</string>
+    <string name="outbound_field_keep_alive_period">保活间隔</string>
     <string name="outbound_field_key_exchange_algorithms">密钥交换算法</string>
     <string name="outbound_field_mac_algorithms">MAC 算法</string>
     <string name="outbound_field_maximum_concurrent_streams">最大并发流数</string>
@@ -1131,6 +1139,8 @@
     <string name="error_vpn_tun_fd_unavailable">VPN TUN 文件描述符不可用</string>
     <string name="error_vpn_tunnel_establish_failed">无法建立 VPN 隧道</string>
     <string name="error_vpn_session_unavailable">无法发布 VPN 会话状态，隧道未启动</string>
+    <string name="settings_vpn_bypass_private_addresses">绕过私有地址</string>
+    <string name="settings_vpn_bypass_private_addresses_summary">私有地址不经过代理核心，VPN DNS 除外</string>
     <string name="settings_vpn_append_http_proxy">追加 HTTP 代理</string>
     <string name="settings_vpn_append_http_proxy_summary">让受支持的应用直接使用 HTTP 代理</string>
     <string name="settings_vpn_hev_tun">使用 Hev TUN</string>
@@ -1412,6 +1422,8 @@
     <string name="settings_resource_files_auto_update_interval">更新周期（小时）</string>
     <string name="settings_resource_files_auto_update_summary">联网时定期更新资源文件</string>
     <string name="settings_resource_files_auto_update_title">资源自动更新</string>
+    <string name="settings_resource_files_core_auto_update_summary">将带远程链接的规则集交由 sing-box 内核在后台按周期自动更新（无需打开 App；仅对远程 .srs/.json 规则集生效）</string>
+    <string name="settings_resource_files_core_auto_update_title">由内核自动更新规则集</string>
     <string name="settings_resource_files_catalog_add_selected">添加 %1$d 个</string>
     <string name="settings_resource_files_catalog_added">已添加并下载 {count} 个资源文件</string>
     <string name="settings_resource_files_catalog_conflicts_skipped">已忽略 {count} 个同名资源文件</string>
@@ -1553,6 +1565,9 @@
     <string name="settings_privacy">隐私</string>
     <string name="settings_theme_color">强调色</string>
     <string name="settings_network_activity_style">网络活动图表</string>
+    <string name="settings_main_switch_location">主开关位置</string>
+    <string name="option_main_switch_navigation_bar">导航栏</string>
+    <string name="option_main_switch_home_card">首页卡片</string>
     <string name="settings_auto_hide_navigation_bar">自动隐藏导航栏</string>
     <string name="settings_auto_hide_navigation_bar_summary">开启后上滑页面自动隐藏底部导航栏</string>
     <string name="theme_color_blue">默认蓝</string>

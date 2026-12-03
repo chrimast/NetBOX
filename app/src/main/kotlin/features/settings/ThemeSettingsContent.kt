@@ -56,6 +56,8 @@ internal fun ThemeSettingsContent(
     seedIndex: Int,
     chartStyleOptions: List<String>,
     networkActivityStyle: Int,
+    mainSwitchLocation: Int,
+    onMainSwitchLocationChange: (Int) -> Unit,
     onColorModeChange: (Int) -> Unit,
     onSeedIndexChange: (Int) -> Unit,
     onNetworkActivityStyleChange: (Int) -> Unit,
@@ -78,9 +80,25 @@ internal fun ThemeSettingsContent(
         value = chartStyleOptions.getOrNull(networkActivityStyle).orEmpty(),
         optionText = chartStyleOptions,
     )
-    if (!showColorMode && !showThemeColor && !showChartStyle) return
+    val switchLocationTitle = stringResource(R.string.settings_main_switch_location)
+    val switchLocationOptions = mainSwitchLocationOptions()
+    val showSwitchLocation = settingsRowMatchesQuery(
+        title = switchLocationTitle,
+        summary = "",
+        value = switchLocationOptions.getOrNull(mainSwitchLocation).orEmpty(),
+        optionText = switchLocationOptions,
+    )
+    if (!showColorMode && !showThemeColor && !showChartStyle && !showSwitchLocation) return
 
     SettingsSectionCard {
+        if (showSwitchLocation) {
+            SettingsSegmentedRow(
+                title = switchLocationTitle,
+                options = switchLocationOptions,
+                selectedIndex = mainSwitchLocation,
+                onSelectedIndexChange = onMainSwitchLocationChange,
+            )
+        }
         if (showColorMode) {
             SettingsSegmentedRow(
                 title = stringResource(R.string.settings_color_mode),
@@ -261,3 +279,9 @@ private fun accentColorFor(index: Int): Color = when (index) {
     0 -> MaterialTheme.colorScheme.primary
     else -> KeyColors.getOrNull(index - 1) ?: MaterialTheme.colorScheme.primary
 }
+
+@Composable
+internal fun mainSwitchLocationOptions(): List<String> = listOf(
+    stringResource(R.string.option_main_switch_navigation_bar),
+    stringResource(R.string.option_main_switch_home_card),
+)

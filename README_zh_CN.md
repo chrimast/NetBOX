@@ -13,8 +13,10 @@ Android sing-box GUI 客户端。
 | 仓库 | GitHub fork 自 | 用途 |
 |---|---|---|
 | [chrimast/NetBOX](https://github.com/chrimast/NetBOX)（`feat/netbox`） | [Asterisk4Magisk/AsteriskBOX](https://github.com/Asterisk4Magisk/AsteriskBOX) | 本 App。用 `git merge upstream/main` 跟上游，**禁止** push 到 Asterisk4Magisk。 |
-| [chrimast/AndroidLibBoxLite](https://github.com/chrimast/AndroidLibBoxLite)（`feat/xhttp-overlay`） | [Asterisk4Magisk/AndroidLibBoxLite](https://github.com/Asterisk4Magisk/AndroidLibBoxLite) | 叠层后的 `libbox.so` / ROOT CLI。与 NetSBX 同一根 reF1nd 针 + lx **客户端**文件。JNI 和 CLI 必须来自这棵树。 |
-| [chrimast/NetSBX](https://github.com/chrimast/NetSBX) | *不是 GitHub fork* | Magisk 姊妹产品（`id=NetSBX`）。同一叠层针；产物是带 `with_ebpf` 的 `sing-box` + `netproxyctl`，不是这份 AAR。 |
+| [chrimast/AndroidLibBoxLite](https://github.com/chrimast/AndroidLibBoxLite)（`feat/xhttp-overlay`） | [Asterisk4Magisk/AndroidLibBoxLite](https://github.com/Asterisk4Magisk/AndroidLibBoxLite) | 为 NetBOX 构建带 XHTTP、VLESS encryption 和 Reality 扩展的 `libbox.so` 与 ROOT CLI，两者使用同一份核心。 |
+| [chrimast/NetSBX](https://github.com/chrimast/NetSBX) | *不是 GitHub fork* | Magisk 姊妹产品（`id=NetSBX`）。共享 reF1nd 基础和客户端协议扩展，单独构建 `sing-box` 和 `netsbxctl`。 |
+
+构建 NetBOX 前，先在 AndroidLibBoxLite 的 NetBOX 源码上构建自定义 AAR，再放到 `app/libs/libbox.aar`。
 
 不要把 Magisk ELF 盖到 `libbox.so`，也不要把 AAR / `linux-arm64` 盖到 NetSBX 的 `bin/sing-box`。不要和 NetSBX 模块同时开 ROOT。
 
@@ -112,7 +114,7 @@ macOS 或 Linux：
 ./gradlew assembleDebug
 ```
 
-构建会下载固定版本的 AndroidLibBoxLite AAR，构建 native submodule，并生成 ABI split APK 和 universal APK。
+构建此版本前，请将定制的 arm64 AndroidLibBoxLite AAR 放到 `app/libs/libbox.aar`。Gradle 会编译原生子模块并生成 arm64 APK。
 
 debug 版本使用 application id `org.asterisk.zcc.abox.debug`，并使用带 DEV 横幅的启动图标（`app/src/debug/res`），因此可以和 release 版本同时安装。
 

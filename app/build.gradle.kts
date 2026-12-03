@@ -156,14 +156,12 @@ dependencies {
     implementation(dependencies.project(":bpfmatcher"))
     implementation(dependencies.project(":bpf2socks"))
     implementation(dependencies.project(":hevtun"))
-    // Local overlay AAR (gitignored) wins over the published pin.
+    // Remote rule-set options and XHTTP require the matching NetBOX overlay.
     val localLibbox = layout.projectDirectory.file("libs/libbox.aar").asFile
-    if (localLibbox.isFile) {
-        implementation(files(localLibbox))
-    } else {
-        //noinspection UseTomlInstead
-        implementation("com.github.asterisk4magisk:libbox:${ProjectConfig.ANDROID_LIB_BOX_LITE_VERSION}@aar")
+    check(localLibbox.isFile) {
+        "Build the NetBOX alpha.15 overlay in AndroidLibBoxLite and place it at app/libs/libbox.aar"
     }
+    implementation(files(localLibbox))
     implementation(libs.ktor.http)
     implementation(libs.kage)
     implementation(libs.kotlinx.serialization.json)

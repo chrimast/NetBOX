@@ -3,6 +3,7 @@
 
 package app
 
+import app.modes.MainSwitchLocationNavigationBar
 import app.modes.ColorModeSystem
 import app.modes.LanguageModeSystem
 import app.modes.NetworkActivityStyleDotted
@@ -44,6 +45,7 @@ data class AppState(
     val hideRecentTasks: Boolean = false,
     val allowScreenshots: Boolean = false,
     val hideLauncherIcon: Boolean = false,
+    val mainSwitchLocation: Int = MainSwitchLocationNavigationBar,
     val autoHideNavigationBar: Boolean = false,
 
     val outboundGroups: List<OutboundGroupState> = emptyList(),
@@ -82,6 +84,7 @@ data class AppState(
     val localProxyListenAllInterfaces: Boolean = false,
     val localProxyUsername: String = "",
     val localProxyPassword: String = "",
+    val enableVpnPrivateAddressBypass: Boolean = false,
     val enableVpnAppendHttpProxy: Boolean = false,
     val enableVpnHevTun: Boolean = false,
 
@@ -117,6 +120,7 @@ data class AppState(
     val enableTrafficStatsNotification: Boolean = false,
     val enableBroadcastControl: Boolean = false,
     val enableResourceAutoUpdate: Boolean = false,
+    val enableResourceCoreAutoUpdate: Boolean = false,
     val resourceAutoUpdateInterval: String = "24",
     val resourceFileSource: Int = ResourceFileSourceDefault,
     val customResourceFileGeositeCategoryAdsAllUrl: String = "",

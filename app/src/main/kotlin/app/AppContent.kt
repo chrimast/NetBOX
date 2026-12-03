@@ -56,6 +56,7 @@ import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
 import androidx.navigationevent.NavigationEventInfo
 import androidx.navigationevent.compose.NavigationBackHandler
 import androidx.navigationevent.compose.rememberNavigationEventState
+import app.modes.MainSwitchLocationNavigationBar
 import app.navigation.MainDestination
 import app.navigation.MainDestinationState
 import app.navigation.Navigator
@@ -358,7 +359,10 @@ private fun WideScreenContent(
     val selectedDestination = mainDestinationState.current
     Row {
         NavigationRail {
-            HomeServicePowerButton(modifier = Modifier.padding(vertical = 12.dp))
+            val appState by LocalAppStateStore.current.collectAppState()
+            if (appState.mainSwitchLocation == MainSwitchLocationNavigationBar) {
+                HomeServicePowerButton(modifier = Modifier.padding(vertical = 12.dp))
+            }
             navigationItems.forEach { item ->
                 NavigationRailItem(
                     selected = selectedDestination == item.destination,
@@ -458,9 +462,15 @@ private fun MainNavigationBar(
     modifier: Modifier = Modifier,
 ) {
     val selectedDestination = mainDestinationState.current
+    val appState by LocalAppStateStore.current.collectAppState()
+    val powerAction: (@Composable () -> Unit)? = if (appState.mainSwitchLocation == MainSwitchLocationNavigationBar) {
+        { HomeServicePowerButton() }
+    } else {
+        null
+    }
     AsteriskFloatingNavigationBar(
         modifier = modifier,
-        trailingAction = { HomeServicePowerButton() },
+        trailingAction = powerAction,
     ) {
         navigationItems.forEach { item ->
             AsteriskFloatingNavigationItem(
@@ -532,6 +542,13 @@ internal class HomeServiceControl(private val operationState: HomeServiceOperati
         set(value) { operationState.modeOperationInProgress = value }
     val serviceOperationInProgress: Boolean get() = operation != HomeServiceOperation.Idle
     val busy: Boolean get() = serviceOperationInProgress || modeOperationInProgress
+    val inProgressLabelRes: Int?
+        get() = when (operation) {
+            HomeServiceOperation.Starting -> R.string.home_service_starting
+            HomeServiceOperation.Stopping -> R.string.home_service_stopping
+            HomeServiceOperation.Applying -> R.string.home_service_applying
+            HomeServiceOperation.Idle -> null
+        }
     var toggleService: () -> Unit = {}
 }
 
@@ -599,12 +616,8 @@ private fun HomeServicePowerButton(modifier: Modifier = Modifier) {
     val appState by LocalAppStateStore.current.collectAppState()
     val control = LocalHomeServiceControl.current
     val label = stringResource(
-        when (control.operation) {
-            HomeServiceOperation.Starting -> R.string.home_service_starting
-            HomeServiceOperation.Stopping -> R.string.home_service_stopping
-            HomeServiceOperation.Applying -> R.string.home_service_applying
-            HomeServiceOperation.Idle -> if (appState.proxyRunning) R.string.home_service_stop else R.string.home_service_start
-        },
+        control.inProgressLabelRes
+            ?: if (appState.proxyRunning) R.string.home_service_stop else R.string.home_service_start,
     )
     val status = stringResource(if (appState.proxyRunning) R.string.home_service_enabled else R.string.home_service_disabled)
     AsteriskFloatingNavigationAction(

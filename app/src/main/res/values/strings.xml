@@ -472,6 +472,10 @@
     <string name="outbound_choice_with_group">%1$s (%2$s)</string>
     <string name="outbound_choice_with_type">%1$s (%2$s)</string>
     <string name="outbound_editor_field_required">%1$s is required</string>
+    <string name="outbound_editor_http_path_host_conflict">Set either a request path or a Host header.</string>
+    <string name="outbound_editor_http_version_auto">Automatic</string>
+    <string name="outbound_editor_http_version_path_or_host_conflict">A request path or Host header requires HTTP/1.1.</string>
+    <string name="outbound_editor_http_version_requires_tls">Enable TLS for the current HTTP version settings.</string>
     <string name="outbound_editor_integer_invalid">%1$s must be an integer</string>
     <string name="outbound_editor_key">Name</string>
     <string name="outbound_editor_key_value_empty">No entries</string>
@@ -486,6 +490,7 @@
     <string name="outbound_editor_section_multiplex_summary">Share a physical connection across multiple streams</string>
     <string name="outbound_editor_section_protocol">Protocol</string>
     <string name="outbound_editor_section_protocol_summary">Options specific to the selected proxy protocol</string>
+    <string name="outbound_editor_section_http2_summary">HTTP/2 timeouts, keep-alive, and stream limits</string>
     <string name="outbound_editor_section_quic">QUIC</string>
     <string name="outbound_editor_section_quic_summary">Shared QUIC connection options</string>
     <string name="outbound_editor_section_server">Server</string>
@@ -568,6 +573,8 @@
     <string name="outbound_field_host_key_algorithms">Host key algorithms</string>
     <string name="outbound_field_host_keys">Host keys</string>
     <string name="outbound_field_http_method">HTTP method</string>
+    <string name="outbound_field_http_version">HTTP version</string>
+    <string name="outbound_field_http_disable_version_fallback">Disable version fallback</string>
     <string name="outbound_field_idle_session_check_interval">Idle session check interval</string>
     <string name="outbound_field_idle_session_timeout">Idle session timeout</string>
     <string name="outbound_field_idle_timeout">Idle timeout</string>
@@ -575,6 +582,7 @@
     <string name="outbound_field_insecure_concurrency">Insecure concurrency</string>
     <string name="outbound_field_ipv4_bind_address">IPv4 bind address</string>
     <string name="outbound_field_ipv6_bind_address">IPv6 bind address</string>
+    <string name="outbound_field_keep_alive_period">Keep-alive period</string>
     <string name="outbound_field_key_exchange_algorithms">Key exchange algorithms</string>
     <string name="outbound_field_mac_algorithms">MAC algorithms</string>
     <string name="outbound_field_maximum_concurrent_streams">Maximum concurrent streams</string>
@@ -1147,6 +1155,8 @@
     <string name="error_vpn_tun_fd_unavailable">VPN TUN file descriptor is unavailable</string>
     <string name="error_vpn_tunnel_establish_failed">Unable to establish VPN tunnel</string>
     <string name="error_vpn_session_unavailable">Unable to publish the VPN session; the tunnel was not started</string>
+    <string name="settings_vpn_bypass_private_addresses">Bypass private addresses</string>
+    <string name="settings_vpn_bypass_private_addresses_summary">Exclude private addresses from the proxy core, except VPN DNS</string>
     <string name="settings_vpn_append_http_proxy">Append HTTP proxy</string>
     <string name="settings_vpn_append_http_proxy_summary">Supported apps use HTTP proxy directly</string>
     <string name="settings_vpn_hev_tun">Use Hev TUN</string>
@@ -1429,6 +1439,8 @@
     <string name="settings_resource_files_auto_update_interval">Update interval (hours)</string>
     <string name="settings_resource_files_auto_update_summary">Periodically update resource files when connected</string>
     <string name="settings_resource_files_auto_update_title">Automatic resource updates</string>
+    <string name="settings_resource_files_core_auto_update_summary">Let sing-box update remote rule sets in the background at the configured interval without opening the app (applies to remote .srs/.json rule sets)</string>
+    <string name="settings_resource_files_core_auto_update_title">Core-managed rule-set updates</string>
     <string name="settings_resource_files_catalog_add_selected">Add %1$d</string>
     <string name="settings_resource_files_catalog_added">Added and downloaded {count} resource files</string>
     <string name="settings_resource_files_catalog_conflicts_skipped">Skipped {count} files whose names are already in use</string>
@@ -1573,6 +1585,9 @@
     <string name="settings_privacy">Privacy</string>
     <string name="settings_theme_color">Accent color</string>
     <string name="settings_network_activity_style">Network activity chart</string>
+    <string name="settings_main_switch_location">Main switch location</string>
+    <string name="option_main_switch_navigation_bar">Navigation bar</string>
+    <string name="option_main_switch_home_card">Home card</string>
     <string name="settings_auto_hide_navigation_bar">Auto-hide navigation bar</string>
     <string name="settings_auto_hide_navigation_bar_summary">Hide the bottom bar when scrolling up</string>
     <string name="theme_color_blue">Default blue</string>

@@ -28,6 +28,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -53,6 +54,7 @@ import app.LocalNavigator
 import app.LocalUpdateAppState
 import app.R
 import app.collectAppState
+import app.modes.MainSwitchLocationHomeCard
 import app.modes.NetworkActivityStyleLines
 import app.modes.RunModeBpf2Socks
 import app.modes.RunModeEbpf
@@ -247,6 +249,7 @@ fun SingBoxDashboardPage(
             item("controller") {
                 HomeControllerCard(
                     controllerState = controllerState,
+                    showServiceSwitch = appState.mainSwitchLocation == MainSwitchLocationHomeCard,
                     networkActivityState = networkActivityState,
                     serviceOperationInProgress = serviceOperationInProgress,
                     modeOperationInProgress = modeOperationInProgress,
@@ -315,17 +318,19 @@ fun SingBoxDashboardPage(
 @Composable
 private fun HomeControllerCard(
     controllerState: HomeControllerState,
+    showServiceSwitch: Boolean,
     networkActivityState: HomeNetworkActivityState,
     serviceOperationInProgress: Boolean,
     modeOperationInProgress: Boolean,
     onModeSelected: (Int) -> Unit,
 ) {
+    val control = LocalHomeServiceControl.current
+    val serviceEnabled = controllerState.serviceStatus == HomeServiceStatus.Enabled
+    val operationLabelRes = control.inProgressLabelRes.takeIf { showServiceSwitch }
     AsteriskFocusSurface(
-        title = if (controllerState.serviceStatus == HomeServiceStatus.Enabled) {
-            stringResource(R.string.home_service_enabled)
-        } else {
-            stringResource(R.string.home_service_disabled)
-        },
+        title = stringResource(
+            operationLabelRes ?: if (serviceEnabled) R.string.home_service_enabled else R.string.home_service_disabled,
+        ),
         modifier = HomeContentModifier,
         density = FocusDensity.Large,
         tone = homeFocusTone(controllerState.serviceStatus),
@@ -345,7 +350,25 @@ private fun HomeControllerCard(
                 modifier = Modifier.weight(1f),
             )
         },
-        primaryAction = { HomeServiceRuntimeSummary() },
+        primaryAction = {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                HomeServiceRuntimeSummary()
+                if (showServiceSwitch) {
+                    val label = stringResource(
+                        operationLabelRes ?: if (serviceEnabled) R.string.home_service_stop else R.string.home_service_start,
+                    )
+                    Switch(
+                        checked = serviceEnabled,
+                        onCheckedChange = { control.toggleService() },
+                        enabled = !control.busy,
+                        modifier = Modifier.semantics { contentDescription = label },
+                    )
+                }
+            }
+        },
         forcePrimaryActionStacked = shouldStackHomeServiceRuntimeSummary(),
     ) {
         Box(modifier = Modifier.offset(y = HomeModeControlOffset)) {

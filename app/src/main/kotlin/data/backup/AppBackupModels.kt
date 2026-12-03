@@ -56,6 +56,7 @@ internal data class AppBackupSettings(
     val hideRecentTasks: Boolean = BackupDefaults.hideRecentTasks,
     val allowScreenshots: Boolean = BackupDefaults.allowScreenshots,
     val hideLauncherIcon: Boolean = BackupDefaults.hideLauncherIcon,
+    val mainSwitchLocation: Int = BackupDefaults.mainSwitchLocation,
     val autoHideNavigationBar: Boolean = BackupDefaults.autoHideNavigationBar,
     val outboundListLayout: Int = BackupDefaults.outboundListLayout,
     val outboundListSort: Int = BackupDefaults.outboundListSort,
@@ -80,6 +81,7 @@ internal data class AppBackupSettings(
     val localProxyListenAllInterfaces: Boolean = BackupDefaults.localProxyListenAllInterfaces,
     val localProxyUsername: String = BackupDefaults.localProxyUsername,
     val localProxyPassword: String = BackupDefaults.localProxyPassword,
+    val enableVpnPrivateAddressBypass: Boolean = BackupDefaults.enableVpnPrivateAddressBypass,
     val enableVpnAppendHttpProxy: Boolean = BackupDefaults.enableVpnAppendHttpProxy,
     val enableVpnHevTun: Boolean = BackupDefaults.enableVpnHevTun,
     val tunMtu: String = BackupDefaults.tunMtu,
@@ -94,6 +96,7 @@ internal data class AppBackupSettings(
     val enableBroadcastControl: Boolean = BackupDefaults.enableBroadcastControl,
     val enableAutoConnect: Boolean = BackupDefaults.enableAutoConnect,
     val enableResourceAutoUpdate: Boolean = BackupDefaults.enableResourceAutoUpdate,
+    val enableResourceCoreAutoUpdate: Boolean = BackupDefaults.enableResourceCoreAutoUpdate,
     val resourceAutoUpdateInterval: String = BackupDefaults.resourceAutoUpdateInterval,
     val resourceFileSource: Int = BackupDefaults.resourceFileSource,
     val customResourceFileGeositeCategoryAdsAllUrl: String =

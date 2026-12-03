@@ -9,6 +9,7 @@ import engine.singbox.normalizedEbpfLocalDataPlane
 
 import app.withCompatibleProxyAppListMode
 import app.AppState
+import app.modes.normalizeMainSwitchLocation
 import app.modes.normalizeNetworkActivityStyle
 import app.withNormalizedConnectionTestSettings
 import features.resources.withInitializedBundledRuleSets
@@ -80,6 +81,7 @@ private fun AppState.toBackupSettings(): AppBackupSettings =
         hideRecentTasks = hideRecentTasks,
         allowScreenshots = allowScreenshots,
         hideLauncherIcon = hideLauncherIcon,
+        mainSwitchLocation = mainSwitchLocation,
         autoHideNavigationBar = autoHideNavigationBar,
         outboundListLayout = outboundListLayout,
         outboundListSort = outboundListSort,
@@ -104,6 +106,7 @@ private fun AppState.toBackupSettings(): AppBackupSettings =
         localProxyListenAllInterfaces = localProxyListenAllInterfaces,
         localProxyUsername = localProxyUsername,
         localProxyPassword = localProxyPassword,
+        enableVpnPrivateAddressBypass = enableVpnPrivateAddressBypass,
         enableVpnAppendHttpProxy = enableVpnAppendHttpProxy,
         enableVpnHevTun = enableVpnHevTun,
         tunMtu = tunMtu,
@@ -118,6 +121,7 @@ private fun AppState.toBackupSettings(): AppBackupSettings =
         enableBroadcastControl = enableBroadcastControl,
         enableAutoConnect = enableAutoConnect,
         enableResourceAutoUpdate = enableResourceAutoUpdate,
+        enableResourceCoreAutoUpdate = enableResourceCoreAutoUpdate,
         resourceAutoUpdateInterval = resourceAutoUpdateInterval,
         resourceFileSource = resourceFileSource,
         customResourceFileGeositeCategoryAdsAllUrl = customResourceFileGeositeCategoryAdsAllUrl,
@@ -304,6 +308,7 @@ private fun AppBackupData.toAppState(): AppState {
         hideRecentTasks = settings.hideRecentTasks,
         allowScreenshots = settings.allowScreenshots,
         hideLauncherIcon = settings.hideLauncherIcon,
+        mainSwitchLocation = normalizeMainSwitchLocation(settings.mainSwitchLocation),
         autoHideNavigationBar = settings.autoHideNavigationBar,
         outboundGroups = restoredOutboundGroups,
         nextOutboundGroupId = nextId(
@@ -343,6 +348,7 @@ private fun AppBackupData.toAppState(): AppState {
         localProxyListenAllInterfaces = settings.localProxyListenAllInterfaces,
         localProxyUsername = settings.localProxyUsername,
         localProxyPassword = settings.localProxyPassword,
+        enableVpnPrivateAddressBypass = settings.enableVpnPrivateAddressBypass,
         enableVpnAppendHttpProxy = settings.enableVpnAppendHttpProxy,
         enableVpnHevTun = settings.enableVpnHevTun,
         tunMtu = settings.tunMtu,
@@ -358,6 +364,7 @@ private fun AppBackupData.toAppState(): AppState {
         enableBroadcastControl = settings.enableBroadcastControl,
         enableAutoConnect = settings.enableAutoConnect,
         enableResourceAutoUpdate = settings.enableResourceAutoUpdate,
+        enableResourceCoreAutoUpdate = settings.enableResourceCoreAutoUpdate,
         resourceAutoUpdateInterval = settings.resourceAutoUpdateInterval,
         resourceFileSource = settings.resourceFileSource,
         customResourceFileGeositeCategoryAdsAllUrl = settings.customResourceFileGeositeCategoryAdsAllUrl,

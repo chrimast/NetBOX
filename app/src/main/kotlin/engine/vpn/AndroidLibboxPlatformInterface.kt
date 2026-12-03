@@ -25,6 +25,8 @@ import android.system.OsConstants
 import app.modes.ProxyAppListModeBlacklist
 import app.modes.ProxyAppListModeGlobal
 import app.modes.ProxyAppListModeWhitelist
+import engine.network.NetworkCidrAddress
+import engine.network.PrivateAddressRoutes
 import engine.proxy.LocalProxyLoopbackAddress
 import features.logs.AndroidAppLogger
 import io.nekohasekai.libbox.AutoRedirectHandler
@@ -134,10 +136,18 @@ internal class AndroidLibboxPlatformInterface(
         }
 
         if (options.autoRoute) {
-            if (options.dnsMode.value != Libbox.DNSModeDisabled) {
-                options.dnsServerAddress.toList().forEach { address -> builder.addDnsServer(address) }
+            val dnsServers = if (options.dnsMode.value != Libbox.DNSModeDisabled) {
+                options.dnsServerAddress.toList()
+            } else {
+                emptyList()
             }
-            builder.applyRoutes(options, inet4Addresses.isNotEmpty(), inet6Addresses.isNotEmpty())
+            builder.addVpnDnsServers(dnsServers, config.bypassPrivateAddresses)
+            builder.applyRoutes(
+                options = options,
+                hasIpv4 = inet4Addresses.isNotEmpty(),
+                hasIpv6 = inet6Addresses.isNotEmpty(),
+                bypassPrivateAddresses = config.bypassPrivateAddresses,
+            )
             options.includePackage.toList().forEachInstalledApplication { packageName ->
                 builder.addAllowedApplication(packageName)
             }
@@ -180,8 +190,16 @@ internal class AndroidLibboxPlatformInterface(
         options: TunOptions,
         hasIpv4: Boolean,
         hasIpv6: Boolean,
+        bypassPrivateAddresses: Boolean,
     ) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        if (bypassPrivateAddresses) {
+            // Use libbox's effective ranges so its own route exclusions are preserved.
+            val routes = options.inet4RouteRange.toList() + options.inet6RouteRange.toList()
+            routes.forEach { route ->
+                PrivateAddressRoutes.excludeFrom(NetworkCidrAddress(route.address(), route.prefix()))
+                    .forEach { remaining -> addRoute(remaining.address, remaining.prefixLength) }
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val inet4Routes = options.inet4RouteAddress.toList()
             val inet6Routes = options.inet6RouteAddress.toList()
             if (inet4Routes.isEmpty() && hasIpv4) {

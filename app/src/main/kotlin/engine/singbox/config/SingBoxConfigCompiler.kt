@@ -55,6 +55,8 @@ import engine.vpn.toTunOptions
 import features.resources.runtime.singBoxHostsFiles
 import features.resources.runtime.skipsBundledCoreConfigCheck
 import features.resources.SingBoxRuleSetFileFormat
+import features.resources.isValidHttpResourceUrl
+import features.resources.resourceAutoUpdateIntervalMillis
 import features.resources.runtime.singBoxRuleSetFiles
 import features.resources.singBoxRuleSetFormatOrNull
 import kotlinx.serialization.json.JsonArray
@@ -75,11 +77,56 @@ internal const val APP_TUN_INBOUND = ManagedTunInboundTag
 internal const val APP_DIRECT_OUTBOUND = ManagedDirectOutboundTag
 internal const val APP_ROOT_INBOUND = ManagedRootInboundTag
 
-internal data class SingBoxLocalRuleSet(
+internal data class SingBoxManagedRuleSet(
     val tag: String,
     val path: String,
     val format: SingBoxRuleSetFileFormat,
-)
+    val remote: Remote?,
+) {
+    data class Remote(val url: String, val updateInterval: String, val detour: String?)
+}
+
+internal fun compileManagedRuleSets(
+    appState: AppState,
+    resourceFiles: List<File>,
+    customResourceFileOverrides: Map<Int, File>,
+    exposePorts: Boolean,
+): List<SingBoxManagedRuleSet> {
+    val filesByName = resourceFiles.associateBy { file -> file.name.lowercase() }
+    val resourcesByName = appState.customResourceFiles.associateBy { file -> file.name.lowercase() }
+    val overriddenFilesByName = appState.customResourceFiles.mapNotNull { resource ->
+        customResourceFileOverrides[resource.id]
+            ?.takeIf { file -> file.isFile && file.length() > 0L }
+            ?.let { file -> resource.name.lowercase() to file }
+    }.toMap()
+    val updateInterval = resourceAutoUpdateIntervalMillis(
+        enabled = appState.enableResourceCoreAutoUpdate,
+        hours = appState.resourceAutoUpdateInterval,
+    )?.let { millis -> "${millis / 1_000L}s" }
+    val detour = APP_GLOBAL_SELECTOR.takeIf { exposePorts }
+    return appState.managedRuleSetChoices(filesByName.keys + overriddenFilesByName.keys)
+        .associateBy { choice -> choice.fileName }
+        .values.mapNotNull { choice ->
+            val fileName = choice.fileName.lowercase()
+            val resource = resourcesByName.getValue(fileName)
+            val file = overriddenFilesByName[fileName] ?: filesByName[fileName] ?: return@mapNotNull null
+            val format = choice.fileName.singBoxRuleSetFormatOrNull() ?: return@mapNotNull null
+            // Candidate validation must read the staged file without the core's remote cache.
+            val url = resource.url.trim().takeIf {
+                resource.id !in customResourceFileOverrides && it.isValidHttpResourceUrl()
+            }
+            SingBoxManagedRuleSet(
+                tag = choice.tag,
+                path = file.absolutePath,
+                format = format,
+                remote = if (url != null && updateInterval != null) {
+                    SingBoxManagedRuleSet.Remote(url, updateInterval, detour)
+                } else {
+                    null
+                },
+            )
+        }.distinctBy(SingBoxManagedRuleSet::tag)
+}
 
 internal object SingBoxConfigCompiler {
     fun compile(
@@ -122,39 +169,26 @@ internal object SingBoxConfigCompiler {
         customResourceFileOverrides: Map<Int, File> = emptyMap(),
     ): JsonObject {
         val canonicalState = appState.withCanonicalManagedTagReferences()
-        val filesByName = context.singBoxRuleSetFiles(canonicalState.customResourceFiles)
-            .associateByTo(linkedMapOf()) { file -> file.name.lowercase() }
-        canonicalState.customResourceFiles.forEach { customFile ->
-            customResourceFileOverrides[customFile.id]
-                ?.takeIf { file -> file.isFile && file.length() > 0L }
-                ?.let { file -> filesByName[customFile.name.lowercase()] = file }
-        }
+        val managedRuleSets = compileManagedRuleSets(
+            canonicalState,
+            context.singBoxRuleSetFiles(canonicalState.customResourceFiles),
+            customResourceFileOverrides,
+            exposePorts,
+        )
         val hostsResourcePaths = context.singBoxHostsFiles(
             canonicalState.customResourceFiles,
             customResourceFileOverrides,
         ).mapValues { (_, file) -> file.absolutePath }
-        val choicesByFileName = canonicalState
-            .managedRuleSetChoices(filesByName.keys)
-            .associateBy { choice -> choice.fileName }
-        val localRuleSets = choicesByFileName.values.mapNotNull { choice ->
-            val file = filesByName[choice.fileName.lowercase()] ?: return@mapNotNull null
-            val format = choice.fileName.singBoxRuleSetFormatOrNull() ?: return@mapNotNull null
-            SingBoxLocalRuleSet(
-                tag = choice.tag,
-                path = file.absolutePath,
-                format = format,
-            )
-        }.distinctBy(SingBoxLocalRuleSet::tag)
         val runtimeState = canonicalState
             .withUnavailableManagedRuleSetsDisabled(
-                localRuleSets.mapTo(mutableSetOf(), SingBoxLocalRuleSet::tag),
+                managedRuleSets.mapTo(mutableSetOf(), SingBoxManagedRuleSet::tag),
             )
             .withPrunedDnsServerReferences()
         return compileGeneratedRoot(
             appState = runtimeState,
             runMode = runMode,
             exposePorts = exposePorts,
-            localRuleSets = localRuleSets,
+            managedRuleSets = managedRuleSets,
             hostsResourcePaths = hostsResourcePaths,
             rootUidPolicy = if (runMode == RunModeEbpf || runMode == RunModeTun) {
                 context.resolveRootInboundUidPolicy(runtimeState)
@@ -185,7 +219,7 @@ internal object SingBoxConfigCompiler {
         appState: AppState,
         runMode: Int = appState.runMode,
         exposePorts: Boolean = true,
-        localRuleSets: List<SingBoxLocalRuleSet> = emptyList(),
+        managedRuleSets: List<SingBoxManagedRuleSet> = emptyList(),
         rootUidPolicy: RootInboundUidPolicy = RootInboundUidPolicy(),
         hostsResourcePaths: Map<Int, String> = emptyMap(),
     ): JsonObject = generateRoot(
@@ -193,7 +227,7 @@ internal object SingBoxConfigCompiler {
         appState = appState.withCanonicalManagedTagReferences(),
         runMode = runMode,
         exposePorts = exposePorts,
-        localRuleSets = localRuleSets,
+        managedRuleSets = managedRuleSets,
         hostsResourcePaths = hostsResourcePaths,
         rootUidPolicy = rootUidPolicy,
     )
@@ -203,12 +237,12 @@ internal object SingBoxConfigCompiler {
         appState: AppState,
         runMode: Int = appState.runMode,
         exposePorts: Boolean = true,
-        localRuleSets: List<SingBoxLocalRuleSet> = emptyList(),
+        managedRuleSets: List<SingBoxManagedRuleSet> = emptyList(),
         rootUidPolicy: RootInboundUidPolicy = RootInboundUidPolicy(),
         hostsResourcePaths: Map<Int, String> = emptyMap(),
     ): JsonObject {
-        val managedSourceRoot = sourceRoot.withLocalRuleSets(localRuleSets)
-        val availableRuleSetTags = localRuleSets.mapTo(linkedSetOf(), SingBoxLocalRuleSet::tag)
+        val managedSourceRoot = sourceRoot.withManagedRuleSets(managedRuleSets)
+        val availableRuleSetTags = managedRuleSets.mapTo(linkedSetOf(), SingBoxManagedRuleSet::tag)
         val dnsResult = SingBoxDnsCompiler.compile(appState, hostsResourcePaths)
         var runtime = managedSourceRoot
             .updated("log", compileLog(managedSourceRoot["log"] as? JsonObject, appState))
@@ -254,28 +288,38 @@ internal object SingBoxConfigCompiler {
         SingBoxDeprecatedConfigValidator.validate(runtime)
         runtime = runtime.updated(
             "experimental",
-            compileExperimental(appState),
+            compileExperimental(appState, runMode, managedRuleSets.any { it.remote != null }),
         )
         return runtime
     }
 }
 
-internal fun JsonObject.withLocalRuleSets(localRuleSets: List<SingBoxLocalRuleSet>): JsonObject {
+internal fun JsonObject.withManagedRuleSets(managedRuleSets: List<SingBoxManagedRuleSet>): JsonObject {
     val sourceRoute = this["route"] as? JsonObject
     val sourceRuleSets = sourceRoute?.get("rule_set") as? JsonArray
-    if (sourceRuleSets == null && localRuleSets.isEmpty()) return this
+    if (sourceRuleSets == null && managedRuleSets.isEmpty()) return this
     val retainedRuleSets = sourceRuleSets
         ?.filterNot { element ->
             val tag = ((element as? JsonObject)?.get("tag") as? JsonPrimitive)?.contentOrNull
             tag?.let(::isManagedSingBoxTag) == true
         }
         .orEmpty()
-    val compiledRuleSets: List<JsonElement> = retainedRuleSets + localRuleSets.map { ruleSet ->
+    val compiledRuleSets: List<JsonElement> = retainedRuleSets + managedRuleSets.map { ruleSet ->
         buildJsonObject {
-            put("type", "local")
+            val remote = ruleSet.remote
+            put("type", if (remote == null) "local" else "remote")
             put("tag", ruleSet.tag)
             put("format", ruleSet.format.configValue)
-            put("path", ruleSet.path)
+            if (remote == null) {
+                put("path", ruleSet.path)
+            } else {
+                put("url", remote.url)
+                put("initial_path", ruleSet.path)
+                putJsonObject("http_client") {
+                    remote.detour?.let { put("detour", it) }
+                }
+                put("update_interval", remote.updateInterval)
+            }
         }
     }
     val managedRoute = JsonObject(
@@ -1063,11 +1107,11 @@ private fun JsonArray?.orEmptyObjects(): List<JsonObject> =
 private fun JsonObject.hasAppTag(): Boolean =
     isManagedSingBoxTag((this["tag"] as? JsonPrimitive)?.contentOrNull.orEmpty())
 
-private fun compileExperimental(appState: AppState): JsonObject? {
+private fun compileExperimental(appState: AppState, runMode: Int, hasRemoteRuleSets: Boolean): JsonObject? {
     // The FakeIP store only matters while the managed FakeIP server is compiled.
     val storeFakeIp = appState.storeFakeIp && appState.effectiveFakeIpEnabled
-    // ROOT can restart independently of the UI; retain the last API-selected mode.
-    if (!appState.runMode.isRootRunMode() && !storeFakeIp && !appState.storeDns) return null
+    // Cache the last ROOT mode and keep remote content separate from app-managed seed files.
+    if (!runMode.isRootRunMode() && !storeFakeIp && !appState.storeDns && !hasRemoteRuleSets) return null
     return buildJsonObject {
         putJsonObject("cache_file") {
             put("enabled", true)

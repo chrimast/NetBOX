@@ -58,6 +58,8 @@ internal fun SettingsAppSection(
     onSeedIndexChange: (Int) -> Unit,
     onNetworkActivityStyleChange: (Int) -> Unit,
     onLanguageModeChange: (Int) -> Unit,
+    mainSwitchLocation: Int,
+    onMainSwitchLocationChange: (Int) -> Unit,
     autoHideNavigationBar: Boolean,
     onAutoHideNavigationBarChange: (Boolean) -> Unit,
 ) {
@@ -79,6 +81,8 @@ internal fun SettingsAppSection(
         seedIndex = seedIndex,
         chartStyleOptions = chartStyleOptions,
         networkActivityStyle = networkActivityStyle,
+        mainSwitchLocation = mainSwitchLocation,
+        onMainSwitchLocationChange = onMainSwitchLocationChange,
         onColorModeChange = onColorModeChange,
         onSeedIndexChange = onSeedIndexChange,
         onNetworkActivityStyleChange = onNetworkActivityStyleChange,
@@ -379,6 +383,7 @@ internal fun SettingsProxyModeSections(
     ebpfLocalDnsMode: String,
     enableLocalDns: Boolean,
     enableTrafficStatsNotification: Boolean,
+    enableVpnPrivateAddressBypass: Boolean,
     enableVpnAppendHttpProxy: Boolean,
     enableVpnHevTun: Boolean,
     enableAutoConnect: Boolean,
@@ -397,6 +402,7 @@ internal fun SettingsProxyModeSections(
     onEbpfLocalDataPlaneChange: (String) -> Unit,
     onEbpfLocalDnsModeChange: (String) -> Unit,
     onEnableTrafficStatsNotificationChange: (Boolean) -> Unit,
+    onEnableVpnPrivateAddressBypassChange: (Boolean) -> Unit,
     onEnableVpnAppendHttpProxyChange: (Boolean) -> Unit,
     onEnableVpnHevTunChange: (Boolean) -> Unit,
     onEnableAutoConnectChange: (Boolean) -> Unit,
@@ -444,6 +450,14 @@ internal fun SettingsProxyModeSections(
                     checked = enableTrafficStatsNotification,
                     onCheckedChange = onEnableTrafficStatsNotificationChange,
                     accent = IconAccent.MaskPink,
+                )
+                SwitchPreference(
+                    title = stringResource(R.string.settings_vpn_bypass_private_addresses),
+                    summary = stringResource(R.string.settings_vpn_bypass_private_addresses_summary),
+                    checked = enableVpnPrivateAddressBypass,
+                    onCheckedChange = onEnableVpnPrivateAddressBypassChange,
+                    icon = Icons.Rounded.Route,
+                    accent = IconAccent.MaskGreen,
                 )
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     SwitchPreference(

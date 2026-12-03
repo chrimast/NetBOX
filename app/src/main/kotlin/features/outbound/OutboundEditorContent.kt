@@ -82,9 +82,14 @@ internal fun LazyListScope.outboundEditorSections(state: OutboundEditorContentSt
         items = visibleSections,
         key = { section -> section.section.name },
     ) { section ->
+        val httpVersion = if (section.section == OutboundEditorSection.HTTP_VERSION_OPTIONS) {
+            state.document.effectiveHttpVersion()
+        } else {
+            null
+        }
         EditorSectionCard(
-            title = section.section.localizedTitle(),
-            description = section.section.localizedSummary(),
+            title = section.section.localizedTitle(httpVersion),
+            description = section.section.localizedSummary(httpVersion),
         ) {
             val fieldEnter = AsteriskMotion.contentEnter()
             val fieldExit = AsteriskMotion.contentExit()

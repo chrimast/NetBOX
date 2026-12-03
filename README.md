@@ -13,8 +13,10 @@ Do **not** fork `reF1nd/sing-box`, `Leadaxe/sing-box-lx`, `Fanju6/NetProxy-Magis
 | Repository | GitHub fork of | Why it exists |
 |---|---|---|
 | [chrimast/NetBOX](https://github.com/chrimast/NetBOX) (`feat/netbox`) | [Asterisk4Magisk/AsteriskBOX](https://github.com/Asterisk4Magisk/AsteriskBOX) | This app. Track upstream with `git merge upstream/main`; never push to Asterisk4Magisk. |
-| [chrimast/AndroidLibBoxLite](https://github.com/chrimast/AndroidLibBoxLite) (`feat/xhttp-overlay`) | [Asterisk4Magisk/AndroidLibBoxLite](https://github.com/Asterisk4Magisk/AndroidLibBoxLite) | Overlaid `libbox.so` / ROOT CLI. Same reF1nd pin + lx **client** files as NetSBX. JNI and CLI must come from this tree. |
-| [chrimast/NetSBX](https://github.com/chrimast/NetSBX) | *(not a GitHub fork)* | Magisk sister product (`id=NetSBX`). Same overlay pin; ships `sing-box` + `netproxyctl` with `with_ebpf`, not this AAR. |
+| [chrimast/AndroidLibBoxLite](https://github.com/chrimast/AndroidLibBoxLite) (`feat/xhttp-overlay`) | [Asterisk4Magisk/AndroidLibBoxLite](https://github.com/Asterisk4Magisk/AndroidLibBoxLite) | Builds `libbox.so` and the ROOT CLI on the same core with the XHTTP, VLESS encryption, and Reality client extensions. |
+| [chrimast/NetSBX](https://github.com/chrimast/NetSBX) | *(not a GitHub fork)* | Magisk sister product (`id=NetSBX`). Shares the reF1nd base and client protocol extensions, with separate `sing-box` and `netsbxctl` builds. |
+
+Before building NetBOX, build the custom AAR from the NetBOX sources in AndroidLibBoxLite and place it at `app/libs/libbox.aar`.
 
 Do not copy a Magisk ELF onto `libbox.so`, or an AAR / `linux-arm64` binary onto NetSBX `bin/sing-box`. Do not run NetBOX/NG ROOT together with the NetSBX module.
 
@@ -112,7 +114,7 @@ On macOS or Linux:
 ./gradlew assembleDebug
 ```
 
-The build downloads the pinned AndroidLibBoxLite AAR, builds the native submodules, and produces ABI split APKs plus a universal APK.
+For this release, place the custom arm64 AndroidLibBoxLite AAR at `app/libs/libbox.aar` before running Gradle. The build compiles the native submodules and produces the arm64 APK.
 
 Debug builds carry the application id `org.asterisk.zcc.abox.debug` and a DEV-badged launcher icon (`app/src/debug/res`), so a debug build installs alongside a release build.
 
