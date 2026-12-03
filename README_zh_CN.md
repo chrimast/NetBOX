@@ -2,21 +2,24 @@
 
 # NetBOX
 
-[AsteriskBOX](https://github.com/Asterisk4Magisk/AsteriskBOX) 的衍生：libbox 叠了 NetSBX 风格的 xhttp（Reality / VLESS 真实 encryption / Vision / 可选 pqv）。包名仍是 `org.asterisk.zcc.abox`，装之前先卸官方 AsteriskBOX。
+基于 [AsteriskBOX](https://github.com/Asterisk4Magisk/AsteriskBOX) 的 Android sing-box 客户端，支持 XHTTP、VLESS encryption、Vision 和 Reality 扩展。包名为 `org.asterisk.zcc.abox`，安装 NetBOX 前请先卸载官方 AsteriskBOX。[下载 APK](https://github.com/chrimast/NetBOX/releases)。
 
-Android sing-box GUI 客户端。
-
-## 相关仓库（只保留这些 fork）
-
-**不要**再 fork `reF1nd/sing-box`、`Leadaxe/sing-box-lx`、`Fanju6/NetProxy-Magisk`、AsteriskNG。协议叠层从 NetSBX 拷；Magisk 模块在 NetSBX，不在本仓。
+## 相关仓库
 
 | 仓库 | GitHub fork 自 | 用途 |
 |---|---|---|
-| [chrimast/NetBOX](https://github.com/chrimast/NetBOX)（`feat/netbox`） | [Asterisk4Magisk/AsteriskBOX](https://github.com/Asterisk4Magisk/AsteriskBOX) | 本 App。用 `git merge upstream/main` 跟上游，**禁止** push 到 Asterisk4Magisk。 |
+| [chrimast/NetBOX](https://github.com/chrimast/NetBOX)（`feat/netbox`） | [Asterisk4Magisk/AsteriskBOX](https://github.com/Asterisk4Magisk/AsteriskBOX) | Android 客户端和 APK 打包。 |
+| [chrimast/SingBoxOverlay](https://github.com/chrimast/SingBoxOverlay) | 独立私有仓库 | 维护共用客户端协议源码，检查上游兼容性。 |
 | [chrimast/AndroidLibBoxLite](https://github.com/chrimast/AndroidLibBoxLite)（`feat/xhttp-overlay`） | [Asterisk4Magisk/AndroidLibBoxLite](https://github.com/Asterisk4Magisk/AndroidLibBoxLite) | 为 NetBOX 构建带 XHTTP、VLESS encryption 和 Reality 扩展的 `libbox.so` 与 ROOT CLI，两者使用同一份核心。 |
 | [chrimast/NetSBX](https://github.com/chrimast/NetSBX) | *不是 GitHub fork* | Magisk 姊妹产品（`id=NetSBX`）。共享 reF1nd 基础和客户端协议扩展，单独构建 `sing-box` 和 `netsbxctl`。 |
 
-构建 NetBOX 前，先从[对应 NetBOX Release](https://github.com/chrimast/NetBOX/releases/tag/v1.2.2-netbox.2) 下载 `NetBOX-libbox-v1.15.0-alpha.15-reF1nd-netbox.aar`，保存为 `app/libs/libbox.aar`，并初始化项目 submodule。这个固定版本的 AAR 中，JNI 与 ROOT CLI 使用同一份定制内核；缺少 AAR 时构建会明确失败，不会静默换成原版内核。
+### 更新共用叠层
+
+SingBoxOverlay 检查 reF1nd 的新标签，协议测试通过后上传 `verified-overlay-candidate`。有权限的维护者可从 Actions 下载，也可在叠层仓库运行 `python3 verify.py --latest --output candidate`。采用前先核对候选的 `PIN` 和源码差异。
+
+NetBOX 通过 AndroidLibBoxLite 使用共用叠层。将审查通过的客户端文件纳入 AndroidLibBoxLite 的 `third_party/sing-box-sbx/`，同步内核版本并保留 Android 专用补丁。在 AndroidLibBoxLite 运行 `python3 scripts/build_shared.py --arch arm64 --output libbox.aar`，将产物放入 NetBOX 的 `app/libs/libbox.aar`，再跑 NetBOX 测试和 Release 构建。两个产品目前都从各自仓库里的叠层副本构建，定时检查只生成候选。
+
+[NetBOX `v1.2.2-netbox.2` 发布页](https://github.com/chrimast/NetBOX/releases/tag/v1.2.2-netbox.2) 提供对应的 arm64 AAR 和内核源码。构建该版本无需访问私有叠层仓库。
 
 不要把 Magisk ELF 盖到 `libbox.so`，也不要把 AAR / `linux-arm64` 盖到 NetSBX 的 `bin/sing-box`。不要和 NetSBX 模块同时开 ROOT。
 
