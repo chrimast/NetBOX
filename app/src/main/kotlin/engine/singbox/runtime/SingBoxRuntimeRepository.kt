@@ -6,26 +6,48 @@ package engine.singbox.runtime
 import engine.root.dns.withRootDnsMutation
 import android.content.Context
 import app.AppState
+import app.effects.RuntimeObservation
 import app.effects.SingBoxRuntimeLifecycleTarget
-import app.DefaultConnectionTestUrl
-import app.isValidConnectionTestUrl
 import app.modes.RunModeVpnService
 import engine.proxy.ProxyEngineStartRequest
+import engine.network.DnsEventUpdate
+import engine.network.DnsEventsUnavailable
+import engine.network.ProxyIpProbeException
+import engine.network.ProxyIpProbeRequest
+import engine.network.ProxyIpProbeResponse
+import engine.network.isIpv6Address
+import engine.network.readOrCreateProxyIpProbeToken
+import engine.singbox.config.parseSingBoxJson
 import engine.singbox.singBoxControlConfig
 import engine.singbox.singBoxModeName
 import engine.vpn.VpnSingBoxConfigFactory
+import features.settings.DefaultConnectionTestUrl
+import features.settings.isValidConnectionTestUrl
 import features.logs.AndroidAppLogger
+import features.resources.runtime.singBoxResourceFilesDir
+import features.resources.runtime.singBoxResourceFilePaths
+import features.resources.runtime.skipsBundledCoreConfigCheck
 import io.nekohasekai.libbox.Libbox
 import io.nekohasekai.libbox.StatusMessage
+import java.io.File
+import java.net.URI
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -33,6 +55,10 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration.Companion.milliseconds
 
@@ -46,9 +72,16 @@ internal class SingBoxRuntimeRepository(
     private val trafficHistoryLock = Any()
     private val sessionLock = Any()
     private val delayTestRunGate = SingBoxDelayTestRunGate()
+    private val sharedDelayTasks = SingBoxSharedDelayTasks<SingBoxDelayTaskKey, SingBoxLeafDelayResult>()
+    private val delayMeasurementSequence = AtomicLong()
+    private val publishedDelaySequences = mutableMapOf<String, Long>()
+    private val delayProbeThrottle = SingBoxDelayProbeThrottle(DelayProbeThrottleMillis)
     @Volatile
     private var session: SingBoxCommandClient? = null
     private var sessionTarget: SingBoxCommandTarget? = null
+    private var sessionObservation: RuntimeObservation? = null
+    @Volatile
+    private var runtimeObservation = RuntimeObservation.Foreground
     private var connectJob: Job? = null
     private var generation = 0L
     @Volatile
@@ -56,6 +89,7 @@ internal class SingBoxRuntimeRepository(
     @Volatile
     private var desiredMode = "rule"
     private val modeMutex = Mutex()
+    private val proxySelectionMutex = Mutex()
 
     val state: StateFlow<SingBoxRuntimeState> = mutableState.asStateFlow()
 
@@ -78,14 +112,16 @@ internal class SingBoxRuntimeRepository(
             return
         }
         synchronized(sessionLock) {
-            if (sessionTarget == target && (session != null || connectJob?.isActive == true)) {
-                return
-            }
+            val observation = runtimeObservation
+            if (sessionTarget == target && sessionObservation == observation &&
+                (session != null || connectJob?.isActive == true)
+            ) return
+            replaceSession(target, appState, observation)
         }
-        replaceSession(target, appState)
     }
 
-    override fun resumeForForeground(appState: AppState) {
+    override fun resumeObservation(appState: AppState, observation: RuntimeObservation) {
+        runtimeObservation = observation
         start(appState)
     }
 
@@ -96,9 +132,11 @@ internal class SingBoxRuntimeRepository(
     fun stop(resetSnapshots: Boolean = false) {
         val previous = synchronized(sessionLock) {
             generation += 1L
+            publishedDelaySequences.clear()
             connectJob?.cancel()
             connectJob = null
             sessionTarget = null
+            sessionObservation = null
             session.also { session = null }
         }
         if (previous != null) {
@@ -121,6 +159,7 @@ internal class SingBoxRuntimeRepository(
                     delayTestingCompleted = 0,
                     delayTestingTotal = 0,
                     delayTestingBaselines = emptyMap(),
+                    nodeDelayTesting = emptyMap(),
                     lastError = "",
                 )
             }
@@ -136,13 +175,16 @@ internal class SingBoxRuntimeRepository(
         require(state.value.proxies.updatedAtMillis > 0L) { "sing-box proxy groups are not available" }
     }
 
+    suspend fun readRunningProxyGroups(appState: AppState): SingBoxProxiesState? =
+        SingBoxCommandClient.readProxyGroups(appState.commandTarget())
+
     suspend fun getConnections(appState: AppState): Result<SingBoxConnectionsState> = runCatching {
         requireActiveSession(appState)
         latestConnections
     }
 
-    suspend fun getConnectionCount(appState: AppState): Result<Int> =
-        getConnections(appState).map { it.connections.size }
+    suspend fun getConnectionCounts(appState: AppState): Result<ConnectionCounts> =
+        getConnections(appState).map { it.connections.connectionCounts() }
 
     suspend fun closeConnection(appState: AppState, connectionId: String): Result<Boolean> = runCatching {
         val active = requireActiveSession(appState)
@@ -194,7 +236,7 @@ internal class SingBoxRuntimeRepository(
                     refreshServiceStartedAt(activeGeneration, active)
                     throw error
                 }
-                replaceSession(appState.commandTarget(), appState)
+                replaceSession(appState.commandTarget(), appState, runtimeObservation)
             } else {
                 error("ROOT runtime configuration changes require a supervised restart")
             }
@@ -207,17 +249,26 @@ internal class SingBoxRuntimeRepository(
         proxyName: String,
     ): Result<Unit> = runCatching {
         val active = requireActiveSession(appState)
-        appContext.withRootDnsMutation(appState) {
-            active.selectOutbound(groupName, proxyName)
+        val runGeneration = synchronized(sessionLock) {
+            mutableState.update { it.copy(proxySelectionRevision = it.proxySelectionRevision + 1L) }
+            generation
         }
-        mutableState.update { current ->
-            current.copy(
-                proxies = current.proxies.copy(
-                    groups = current.proxies.groups.map { group ->
-                        if (group.name == groupName) group.copy(now = proxyName) else group
-                    },
-                ),
-            )
+        proxySelectionMutex.withLock {
+            withContext(Dispatchers.IO) {
+                synchronized(sessionLock) {
+                    check(generation == runGeneration && session === active) { "sing-box API session changed before selection" }
+                }
+                appContext.withRootDnsMutation(appState) { active.selectOutbound(groupName, proxyName) }
+                check(updateDelayTestIfGenerationCurrent(runGeneration) { current ->
+                    current.copy(
+                        proxies = current.proxies.copy(
+                            groups = current.proxies.groups.map { group ->
+                                if (group.name == groupName) group.copy(now = proxyName) else group
+                            },
+                        ),
+                    )
+                }) { "sing-box API session changed during selection" }
+            }
         }
     }
 
@@ -236,8 +287,35 @@ internal class SingBoxRuntimeRepository(
     ): Result<SingBoxDelayResult> = runDelayTest(
         appState = appState,
         target = proxyName,
+        singleNode = true,
         buildPlan = { proxies -> buildSingBoxProxyDelayTestPlan(proxies, proxyName) },
     )
+
+    /**
+     * Background latency refresh shares slots with later single-node tests and yields to a group
+     * batch. It is skipped while user work already runs. A tag
+     * probed within [DelayProbeThrottleMillis] is skipped, so a start followed by a résumé, or
+     * a quick back-and-forth between apps, tests once.
+     */
+    suspend fun probeProxyDelay(
+        appState: AppState,
+        proxyName: String,
+        nowMillis: Long,
+    ) {
+        if (!delayProbeThrottle.take(proxyName, nowMillis)) return
+        // A child job, so that preempting the probe cancels only the probe, never the caller.
+        coroutineScope {
+            launch {
+                runDelayTest(
+                    appState = appState,
+                    target = proxyName,
+                    singleNode = true,
+                    preemptible = true,
+                    buildPlan = { proxies -> buildSingBoxProxyDelayTestPlan(proxies, proxyName) },
+                )
+            }
+        }
+    }
 
     suspend fun refreshMemoryNow(appState: AppState): Long? {
         return runCatching {
@@ -246,17 +324,28 @@ internal class SingBoxRuntimeRepository(
         }.getOrNull()
     }
 
-    private fun replaceSession(target: SingBoxCommandTarget, appState: AppState) {
+    private fun replaceSession(
+        target: SingBoxCommandTarget,
+        appState: AppState,
+        observation: RuntimeObservation,
+    ) {
         val old: SingBoxCommandClient?
         val nextGeneration: Long
         lateinit var next: SingBoxCommandClient
         synchronized(sessionLock) {
             generation += 1L
+            publishedDelaySequences.clear()
             nextGeneration = generation
             connectJob?.cancel()
             old = session
+            val sameTarget = sessionTarget == target
+            val observationChanged = sameTarget && old != null && sessionObservation != observation
             session = null
             sessionTarget = target
+            sessionObservation = observation
+            if (!sameTarget || observation == RuntimeObservation.Overlay) {
+                latestConnections = SingBoxConnectionsState()
+            }
             next = SingBoxCommandClient(
                 target,
                 commandListener(nextGeneration, target, appState),
@@ -264,14 +353,15 @@ internal class SingBoxRuntimeRepository(
             mutableState.update { current ->
                 current.copy(
                     running = false,
-                    serviceStartedAtMillis = 0L,
+                    serviceStartedAtMillis = if (sameTarget) current.serviceStartedAtMillis else 0L,
                     control = target.control,
                     traffic = current.traffic.copy(connected = false),
-                    proxiesRefreshing = true,
+                    proxiesRefreshing = observation == RuntimeObservation.Foreground,
                     delayTestingTarget = null,
                     delayTestingCompleted = 0,
                     delayTestingTotal = 0,
                     delayTestingBaselines = emptyMap(),
+                    nodeDelayTesting = emptyMap(),
                     lastError = "",
                 )
             }
@@ -280,7 +370,12 @@ internal class SingBoxRuntimeRepository(
                 var lastError: Throwable? = null
                 repeat(ConnectAttempts) { attempt ->
                     if (!isCurrent(nextGeneration, target)) return@launch
-                    val result = runCatching { next.connect() }
+                    val result = runCatching {
+                        next.connect(
+                            includeGroupsAndLogs = observation == RuntimeObservation.Foreground,
+                            includeConnections = observation != RuntimeObservation.Overlay,
+                        )
+                    }
                     if (result.isSuccess) {
                         val installed = synchronized(sessionLock) {
                             if (isCurrentLocked(nextGeneration, target)) {
@@ -295,6 +390,7 @@ internal class SingBoxRuntimeRepository(
                             return@launch
                         }
                         refreshServiceStartedAt(nextGeneration, next)
+                        if (observationChanged) return@launch
                         runCatching {
                             // Read inside the lock: a reconnect must not restore its original snapshot.
                             modeMutex.withLock {
@@ -367,6 +463,7 @@ internal class SingBoxRuntimeRepository(
                         delayTestingCompleted = 0,
                         delayTestingTotal = 0,
                         delayTestingBaselines = emptyMap(),
+                        nodeDelayTesting = emptyMap(),
                         lastError = message,
                     )
                 }
@@ -375,7 +472,7 @@ internal class SingBoxRuntimeRepository(
                         delay(ReconnectDelayMillis.milliseconds)
                         synchronized(sessionLock) {
                             if (isCurrentLocked(listenerGeneration, target)) {
-                replaceSession(target, appState)
+                                replaceSession(target, appState, runtimeObservation)
                             }
                         }
                     }
@@ -476,12 +573,73 @@ internal class SingBoxRuntimeRepository(
     suspend fun activeCommandClient(appState: AppState): SingBoxCommandClient =
         requireActiveSession(appState)
 
+    suspend fun usesBundledCore(runMode: Int): Boolean = withContext(Dispatchers.IO) {
+        !appContext.skipsBundledCoreConfigCheck(runMode)
+    }
+
+    suspend fun proxyEntryHosts(node: String): List<String> = withContext(Dispatchers.IO) {
+        val file = File(appContext.singBoxResourceFilePaths().dataDir, "config.json")
+        val config = parseSingBoxJson(file.readText())
+        val outbound = sequenceOf("outbounds", "endpoints")
+            .flatMap { (config[it] as? JsonArray).orEmpty().asSequence() }
+            .filterIsInstance<JsonObject>()
+            .firstOrNull { (it["tag"] as? JsonPrimitive)?.contentOrNull == node }
+            ?: return@withContext emptyList()
+        val server = (outbound["server"] as? JsonPrimitive)?.contentOrNull
+        val type = (outbound["type"] as? JsonPrimitive)?.contentOrNull
+        if (!server.isNullOrBlank()) {
+            val address = server.trim()
+            val host = if (type == "openconnect" && !isIpv6Address(address)) {
+                val url = if ("://" in address) address else "https://$address"
+                runCatching { URI(url).host?.removeSurrounding("[", "]") }.getOrNull()
+            } else {
+                address
+            }
+            return@withContext listOfNotNull(host)
+        }
+        if (type == "openvpn-client") {
+            return@withContext (outbound["servers"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
+                .mapNotNull { (it["server"] as? JsonPrimitive)?.contentOrNull?.takeIf(String::isNotBlank) }
+        }
+        (outbound["peers"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
+            .mapNotNull { (it["address"] as? JsonPrimitive)?.contentOrNull?.takeIf(String::isNotBlank) }
+    }
+
+    suspend fun probeProxyIp(appState: AppState, request: ProxyIpProbeRequest): ProxyIpProbeResponse =
+        withContext(Dispatchers.IO) {
+            if (!appState.proxyRunning || appContext.skipsBundledCoreConfigCheck(appState.runMode)) {
+                throw ProxyIpProbeException("UNSUPPORTED")
+            }
+            val target = appState.commandTarget()
+            val active = synchronized(sessionLock) {
+                session.takeIf { sessionTarget == target && state.value.running }
+            } ?: throw ProxyIpProbeException("NOT_RUNNING")
+            val token = readOrCreateProxyIpProbeToken(appContext.singBoxResourceFilesDir())
+            val result = active.probeProxyIp(request, token)
+            if (session !== active) throw ProxyIpProbeException("RUNTIME_CHANGED")
+            result
+        }
+
+    fun dnsEvents(appState: AppState): Flow<DnsEventUpdate> = flow {
+        if (appContext.skipsBundledCoreConfigCheck(appState.runMode)) throw DnsEventsUnavailable()
+        val active = activeCommandClient(appState)
+        val token = readOrCreateProxyIpProbeToken(appContext.singBoxResourceFilesDir())
+        emitAll(active.dnsEvents(token))
+    }.flowOn(Dispatchers.IO)
+
     private suspend fun runDelayTest(
         appState: AppState,
         target: String,
+        singleNode: Boolean = false,
+        preemptible: Boolean = false,
         buildPlan: (SingBoxProxiesState) -> SingBoxDelayTestPlan,
     ): Result<SingBoxDelayResult> = runDelayTestCatching {
-        val lease = delayTestRunGate.acquire()
+        val lease = if (preemptible) {
+            delayTestRunGate.tryAcquirePreemptible(currentCoroutineContext()[Job]!!, target)
+                ?: error("sing-box delay test is already running")
+        } else {
+            delayTestRunGate.acquire(nodeName = target.takeIf { singleNode })
+        }
         try {
             val active = requireActiveSession(appState)
             val runGeneration = synchronized(sessionLock) {
@@ -490,109 +648,137 @@ internal class SingBoxRuntimeRepository(
             }
             val before = state.value
             val plan = buildPlan(before.proxies)
-            val baselineTimes = plan.freshnessBaselines(
-                failureBaselines = before.delayFailureBaselines,
-            )
-            check(
-                updateDelayTestIfGenerationCurrent(runGeneration) { current ->
-                    current.startingDelayTest(
-                        target = target,
-                        baselines = baselineTimes,
-                        targetNames = plan.targetNames,
-                        totalCount = plan.leafTargetNames.size,
-                    )
-                },
-            ) {
-                "sing-box API session changed during delay test"
-            }
+            val baselineTimes = plan.freshnessBaselines(before.delayFailureBaselines)
+            val targetsByLeaf = plan.targetNames.groupBy { name -> plan.selectedLeaves[name] ?: name }
+            check(updateDelayTestIfGenerationCurrent(runGeneration) { current ->
+                current.startingDelayTest(target, singleNode, baselineTimes, plan.targetNames, plan.leafTargetNames.size)
+            }) { "sing-box API session changed during delay test" }
             try {
-                delay(DelayTestTimestampBoundaryWaitMillis.milliseconds)
-                // One measurement per leaf outbound with the user's custom
-                // URL test options (link/timeout/unified delay/handshake),
-                // husi style; the submission pool bounds concurrency and
-                // runs the blocking daemon calls on Dispatchers.IO. Each
-                // completed submission bumps the visible progress counter
-                // (under the session lock, so concurrent workers can't race).
-                val submissions = submitSingBoxDelayCommandsAsync(
-                    submissionNames = plan.leafTargetNames,
-                    concurrency = appState.connectionTestConcurrent,
-                    onCompleted = {
-                        updateDelayTestIfGenerationCurrent(runGeneration) { current ->
-                            if (current.delayTestingTarget == target) {
-                                current.copy(
-                                    delayTestingCompleted = current.delayTestingCompleted + 1,
+                val results = runSingBoxDelayBatch(
+                    targets = plan.leafTargetNames,
+                    batchResults = !singleNode,
+                    onResults = { batch: List<SingBoxLeafDelayResult> ->
+                        val completed = buildMap {
+                            for (leaf in batch) {
+                                for (name in targetsByLeaf[leaf.name].orEmpty()) put(name, leaf)
+                            }
+                        }
+                        val completedNames = completed.keys
+                        publishDelayTestResults(runGeneration, completed, baselineTimes) { current ->
+                            if (singleNode) {
+                                val progress = current.nodeDelayTesting[target]
+                                if (progress == null) current else current.copy(
+                                    nodeDelayTesting = current.nodeDelayTesting +
+                                        (target to progress.copy(
+                                            completed = progress.completed + batch.size,
+                                            baselines = progress.baselines - completedNames,
+                                        )),
                                 )
-                            } else {
-                                current
-                            }
+                            } else if (current.delayTestingTarget == target) {
+                                current.copy(
+                                    delayTestingCompleted = current.delayTestingCompleted + batch.size,
+                                    delayTestingBaselines = current.delayTestingBaselines - completedNames,
+                                )
+                            } else current
                         }
                     },
-                    submit = { leafName ->
-                        synchronized(sessionLock) {
-                            check(generation == runGeneration && session === active) {
-                                "sing-box API session changed during delay test"
-                            }
-                        }
-                        active.urlTestWithOptions(
-                            outboundTag = leafName,
-                            link = appState.connectionTestUrl.trim()
-                                .takeIf(::isValidConnectionTestUrl)
-                                ?: DefaultConnectionTestUrl,
-                            timeoutMillis = appState.connectionTestTimeoutMillis,
-                            unifiedDelay = appState.connectionTestUnifiedDelay,
-                            ignoreHandshakeTime = appState.connectionTestIgnoreHandshakeTime,
-                        )
-                    },
-                )
-                if (submissions.successfulNames.isEmpty()) {
-                    val failure = SingBoxDelayResult(failedTargets = plan.targetNames)
-                    updateDelayTestIfGenerationCurrent(runGeneration) { current ->
-                        current.finishingDelayTest(target, failure)
-                    }
-                    error("Failed to submit sing-box delay test commands")
+                ) { leafName ->
+                    measureSharedDelay(appState, active, runGeneration, leafName, target.takeUnless { singleNode })
                 }
-                val knownFailures = plan.knownSubmissionFailures(submissions)
-                val completed = awaitSingBoxDelayTestSnapshot(
-                    runtimeStates = runtimeStatesForGeneration(runGeneration),
-                    plan = plan,
-                    baselineTimes = baselineTimes,
-                    knownFailures = knownFailures,
-                    idleTimeoutMillis = DelayTestNoProgressTimeoutMillis,
-                    hardTimeoutMillis = plan.deadlineMillis(
-                        connectionTestTimeoutMillis = appState.connectionTestTimeoutMillis,
-                        concurrency = appState.connectionTestConcurrent,
-                    ),
-                )
-                val result = plan.finish(
-                    delays = completed.freshDelays,
-                )
-                check(
-                    updateDelayTestIfGenerationCurrent(runGeneration) { current ->
-                        check(current.delayTestingTarget == target) {
-                            "sing-box delay test is no longer active"
-                        }
-                        current.finishingDelayTest(target, result)
-                    },
-                ) {
-                    "sing-box API session changed during delay test"
-                }
+                val delays = results.mapNotNull { result -> result.delay?.let { result.name to it } }.toMap()
+                val result = plan.finish(delays)
+                check(updateDelayTestIfGenerationCurrent(runGeneration) { current ->
+                    current.clearingDelayTest(target, singleNode)
+                }) { "sing-box API session changed during delay test" }
+                check(result.delays.isNotEmpty()) { "Failed to complete sing-box delay test commands" }
                 result
             } finally {
-                updateDelayTestIfGenerationCurrent(runGeneration) { current ->
-                    if (current.delayTestingTarget == target) {
-                        current.copy(
-                            delayTestingTarget = null,
-                            delayTestingCompleted = 0,
-                            delayTestingTotal = 0,
-                            delayTestingBaselines = emptyMap(),
-                        )
-                    } else {
-                        current
-                    }
-                }
+                updateDelayTestIfGenerationCurrent(runGeneration) { it.clearingDelayTest(target, singleNode) }
             }
         } finally {
             lease.release()
+        }
+    }
+
+    private suspend fun measureSharedDelay(
+        appState: AppState,
+        active: SingBoxCommandClient,
+        runGeneration: Long,
+        leafName: String,
+        owner: String?,
+    ): SingBoxLeafDelayResult {
+        val key = SingBoxDelayTaskKey(
+            generation = runGeneration,
+            name = leafName,
+            url = appState.connectionTestUrl.trim().takeIf(::isValidConnectionTestUrl) ?: DefaultConnectionTestUrl,
+            timeoutMillis = appState.connectionTestTimeoutMillis,
+            unifiedDelay = appState.connectionTestUnifiedDelay,
+            ignoreHandshakeTime = appState.connectionTestIgnoreHandshakeTime,
+        )
+        // The RPC returns no delay value: different options for the same outbound must not
+        // overwrite each other's history before their command-stream result is observed.
+        return sharedDelayTasks.run(
+            key, appState.connectionTestConcurrent.coerceAtLeast(1), owner,
+            resourceKey = runGeneration to leafName,
+        ) {
+            val before = state.value
+            val plan = SingBoxDelayTestPlan(
+                leafTargetNames = listOf(leafName),
+                targetNames = setOf(leafName),
+                baselineTimes = mapOf(leafName to (before.proxies.nodeByName[leafName]?.delayUpdatedAtEpochSeconds ?: Long.MIN_VALUE)),
+            )
+            val baselines = plan.freshnessBaselines(before.delayFailureBaselines)
+            // The command stream timestamps history in seconds. Only wait when the previous
+            // measurement belongs to this second; cold nodes need no artificial startup delay.
+            delay(singBoxDelayTimestampWaitMillis(baselines.getValue(leafName), System.currentTimeMillis()).milliseconds)
+            synchronized(sessionLock) {
+                check(generation == runGeneration && session === active) { "sing-box API session changed during delay test" }
+            }
+            currentCoroutineContext().ensureActive()
+            // Once submitted, drain the matching history even if its last waiter leaves.
+            // The next request for this outbound must not consume this call's late snapshot.
+            withContext(NonCancellable) {
+                val submitted = runDelayTestCatching {
+                    active.urlTestWithOptions(leafName, key.url, key.timeoutMillis, key.unifiedDelay, key.ignoreHandshakeTime)
+                }
+                val delay = if (submitted.isFailure) {
+                    null
+                } else {
+                    val completed = awaitSingBoxDelayTestSnapshot(
+                        runtimeStates = runtimeStatesForGeneration(runGeneration),
+                        plan = plan,
+                        baselineTimes = baselines,
+                        knownFailures = emptySet(),
+                        idleTimeoutMillis = DelayTestNoProgressTimeoutMillis,
+                        hardTimeoutMillis = plan.deadlineMillis(appState.connectionTestTimeoutMillis, 1),
+                    )
+                    completed.freshDelays[leafName]
+                }
+                SingBoxLeafDelayResult(leafName, delay, delayMeasurementSequence.incrementAndGet())
+            }
+        }
+    }
+
+    private fun publishDelayTestResults(
+        runGeneration: Long,
+        completed: Map<String, SingBoxLeafDelayResult>,
+        baselines: Map<String, Long>,
+        updateProgress: (SingBoxRuntimeState) -> SingBoxRuntimeState,
+    ) {
+        synchronized(sessionLock) {
+            if (generation != runGeneration) return
+            val delays = mutableMapOf<String, Int>()
+            val failures = mutableSetOf<String>()
+            for ((name, measurement) in completed) {
+                val published = publishedDelaySequences[name] ?: Long.MIN_VALUE
+                if (measurement.sequence < published) continue
+                publishedDelaySequences[name] = measurement.sequence
+                if (measurement.delay == null) failures += name else delays[name] = measurement.delay
+            }
+            val result = SingBoxDelayResult(delays, failures)
+            mutableState.update { current ->
+                updateProgress(current.withDelayTestResult(result, baselines))
+            }
         }
     }
 
@@ -654,8 +840,8 @@ internal class SingBoxRuntimeRepository(
         const val ConnectRetryMillis = 750L
         const val ReconnectDelayMillis = 1_000L
         const val SessionWaitMillis = 8_000L
-        const val DelayTestTimestampBoundaryWaitMillis = 1_100L
         const val DelayTestNoProgressTimeoutMillis = 5_000L
+        const val DelayProbeThrottleMillis = 30_000L
         const val LogTag = "SingBoxRuntime"
     }
 }
@@ -680,37 +866,60 @@ internal fun SingBoxRuntimeState.withProxySnapshot(
 ): SingBoxRuntimeState = copy(
     running = true,
     proxies = proxies,
+    delayFailureBaselines = delayFailureBaselines.filter { (name, baseline) ->
+        val node = proxies.nodeByName[name]
+        node?.delay == null || node.delay < 0 || (node.delayUpdatedAtEpochSeconds ?: Long.MIN_VALUE) <= baseline
+    },
     proxiesRefreshing = false,
     lastError = "",
 )
 
 internal fun SingBoxRuntimeState.startingDelayTest(
     target: String,
+    singleNode: Boolean,
     baselines: Map<String, Long>,
     targetNames: Set<String>,
     totalCount: Int,
-): SingBoxRuntimeState = copy(
-    delayTestingTarget = target,
-    delayTestingCompleted = 0,
-    delayTestingTotal = totalCount.coerceAtLeast(0),
-    delayTestingBaselines = baselines,
-    delayFailureBaselines = delayFailureBaselines - targetNames,
-)
-
-internal fun SingBoxRuntimeState.finishingDelayTest(
-    target: String,
-    result: SingBoxDelayResult,
 ): SingBoxRuntimeState {
-    if (delayTestingTarget != target) return this
+    val current = copy(delayFailureBaselines = delayFailureBaselines - targetNames)
+    return if (singleNode) {
+        current.copy(nodeDelayTesting = nodeDelayTesting + (target to SingBoxDelayProgress(baselines, totalCount)))
+    } else {
+        current.copy(
+            delayTestingTarget = target,
+            delayTestingCompleted = 0,
+            delayTestingTotal = totalCount.coerceAtLeast(0),
+            delayTestingBaselines = baselines,
+        )
+    }
+}
+
+internal fun SingBoxRuntimeState.clearingDelayTest(target: String, singleNode: Boolean): SingBoxRuntimeState =
+    if (singleNode) {
+        if (target !in nodeDelayTesting) this else copy(nodeDelayTesting = nodeDelayTesting - target)
+    } else if (delayTestingTarget == target) {
+        copy(
+            delayTestingTarget = null,
+            delayTestingCompleted = 0,
+            delayTestingTotal = 0,
+            delayTestingBaselines = emptyMap(),
+        )
+    } else this
+
+internal fun SingBoxRuntimeState.withDelayTestResult(
+    result: SingBoxDelayResult,
+    baselines: Map<String, Long>,
+): SingBoxRuntimeState {
+    val currentFailures = result.failedTargets.filterTo(linkedSetOf()) { name ->
+        val node = proxies.nodeByName[name]
+        node?.delay == null || node.delay < 0 ||
+            (node.delayUpdatedAtEpochSeconds ?: Long.MIN_VALUE) <= (baselines[name] ?: Long.MIN_VALUE)
+    }
     return copy(
-        delayTestingTarget = null,
-        delayTestingCompleted = 0,
-        delayTestingTotal = 0,
-        delayTestingBaselines = emptyMap(),
         delayFailureBaselines = mergeSingBoxDelayFailures(
             currentFailureBaselines = delayFailureBaselines,
-            result = result,
-            runBaselines = delayTestingBaselines,
+            result = result.copy(failedTargets = currentFailures),
+            runBaselines = baselines,
         ),
     )
 }

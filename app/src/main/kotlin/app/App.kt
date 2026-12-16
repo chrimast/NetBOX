@@ -27,14 +27,12 @@ import engine.proxy.VpnPermissionRequester
 import features.logs.AndroidCoreLogRepository
 import features.logs.AndroidAsteriskdLogRepository
 import features.logs.AndroidLogcatRepository
-import features.monitoring.MonitoringRepository
 import features.resources.ResourceFileUseCase
 import features.settings.locale.ProvideAppLanguage
 import features.settings.usecase.RootBootScriptUseCase
 import features.settings.usecase.RootEbpfProbeUseCase
 import features.settings.usecase.SwitchRunModeUseCase
 import features.settings.usecase.ApplyServiceControlUseCase
-import system.AndroidNetworkInterfaceProvider
 import system.AndroidPackageProvider
 import system.AndroidRootShellGateway
 import system.AndroidUserSpaceProvider
@@ -53,6 +51,7 @@ fun App(
     logFileCreator: suspend (String) -> Uri?,
     outboundShareFileCreator: suspend (String) -> Uri?,
     requestVpnPermission: VpnPermissionRequester,
+    requestConnectionOverlayPermission: () -> Boolean,
 ) {
     val appContext = LocalContext.current.applicationContext
     val systemUiSnapshot = appContext.currentSystemUiSnapshot()
@@ -72,9 +71,6 @@ fun App(
             rootAccess = rootAccess,
             userSpaces = userSpaces,
         )
-    }
-    val networkInterfaces = remember(rootAccess) {
-        AndroidNetworkInterfaceProvider(rootAccess)
     }
     val resourceFileUseCase = remember(appContext, resourceFilePicker, rootAccess, stateStore) {
         ResourceFileUseCase(
@@ -100,9 +96,7 @@ fun App(
     val outboundPingRuntime = remember(application) { application.outboundPingRuntime }
     val outboundRepository = remember(application) { application.outboundRepository }
     val outboundListProjectionCache = remember(application) { application.outboundListProjectionCache }
-    val monitoring = remember(appScope, appContext, rootAccess, stateStore, singBoxRuntime) {
-        MonitoringRepository(appScope, appContext, rootAccess, stateStore, singBoxRuntime)
-    }
+    val monitoring = application.monitoring
     val proxyEngine = remember(application) { application.proxyEngine }
     val enhancementModuleCoordinator = remember(appContext) {
         EnhancementModuleCoordinator { AndroidEnhancementModuleBackend(appContext) }
@@ -141,7 +135,6 @@ fun App(
         rootAccess,
         userSpaces,
         packageCatalog,
-        networkInterfaces,
         resourceFileUseCase,
         resourceFileUpdateCoordinator,
         appBackupUseCase,
@@ -155,6 +148,7 @@ fun App(
         monitoring,
         proxyServiceUseCase,
         requestVpnPermission,
+        requestConnectionOverlayPermission,
         switchRunModeUseCase,
         applyServiceControlUseCase,
         rootBootScriptUseCase,
@@ -171,7 +165,6 @@ fun App(
             rootAccess = rootAccess,
             userSpaces = userSpaces,
             packageCatalog = packageCatalog,
-            networkInterfaces = networkInterfaces,
             resourceFileUseCase = resourceFileUseCase,
             resourceFileUpdateCoordinator = resourceFileUpdateCoordinator,
             appBackupUseCase = appBackupUseCase,
@@ -184,8 +177,10 @@ fun App(
             outboundRepository = outboundRepository,
             outboundListProjectionCache = outboundListProjectionCache,
             monitoring = monitoring,
+            connectionMonitorOverlay = application.connectionMonitorOverlay,
             proxyServiceUseCase = proxyServiceUseCase,
             requestVpnPermission = requestVpnPermission,
+            requestConnectionOverlayPermission = requestConnectionOverlayPermission,
             switchRunModeUseCase = switchRunModeUseCase,
             applyServiceControlUseCase = applyServiceControlUseCase,
             rootBootScriptUseCase = rootBootScriptUseCase,

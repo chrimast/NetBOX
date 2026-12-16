@@ -8,9 +8,10 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.core.content.edit
 import app.AppState
-import app.modes.normalizeMainSwitchLocation
 import app.modes.normalizeNetworkActivityStyle
-import app.withNormalizedConnectionTestSettings
+import app.modes.normalizeMainSwitchLocation
+import app.modes.normalizeNavigationBarStyle
+import features.settings.withNormalizedConnectionTestSettings
 import features.settings.servicecontrol.ServiceControlSchedule
 import features.settings.servicecontrol.ServiceControlKeyguard
 import features.settings.servicecontrol.ServiceControlSettings
@@ -61,12 +62,15 @@ internal class AppSettingsPreferences(
             hideRecentTasks = preferences.getBoolean(KeyHideRecentTasks, defaults.hideRecentTasks),
             allowScreenshots = preferences.getBoolean(KeyAllowScreenshots, defaults.allowScreenshots),
             hideLauncherIcon = preferences.getBoolean(KeyHideLauncherIcon, defaults.hideLauncherIcon),
-            mainSwitchLocation = normalizeMainSwitchLocation(
-                preferences.getInt(KeyMainSwitchLocation, defaults.mainSwitchLocation),
-            ),
             autoHideNavigationBar = preferences.getBoolean(
                 KeyAutoHideNavigationBar,
                 defaults.autoHideNavigationBar,
+            ),
+            navigationBarStyle = normalizeNavigationBarStyle(
+                preferences.getInt(KeyNavigationBarStyle, defaults.navigationBarStyle),
+            ),
+            mainSwitchLocation = normalizeMainSwitchLocation(
+                preferences.getInt(KeyMainSwitchLocation, defaults.mainSwitchLocation),
             ),
             outboundListLayout = preferences.getInt(
                 KeyOutboundListLayout,
@@ -468,8 +472,9 @@ internal const val KeySeedIndex = "seed_index"
 internal const val KeyHideRecentTasks = "hide_recent_tasks"
 internal const val KeyAllowScreenshots = "allow_screenshots"
 internal const val KeyHideLauncherIcon = "hide_launcher_icon"
-internal const val KeyMainSwitchLocation = "main_switch_location"
 internal const val KeyAutoHideNavigationBar = "auto_hide_navigation_bar"
+internal const val KeyNavigationBarStyle = "navigation_bar_style"
+internal const val KeyMainSwitchLocation = "main_switch_location"
 private const val KeySubscriptionHwid = "subscription_hwid"
 internal const val KeyOutboundListLayout = "outbound_list_layout"
 internal const val KeyOutboundListSort = "outbound_list_sort"

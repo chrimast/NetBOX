@@ -6,6 +6,8 @@ package app
 import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -22,11 +24,10 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
+import app.modes.RunModeVpnService
 import com.journeyapps.barcodescanner.ScanContract
 import data.AppSettingsPreferences
 import engine.vpn.AndroidVpnPermissionRequester
-import features.logs.AndroidLogFileCreator
-import features.resources.runtime.AndroidResourceFilePicker
 import features.settings.locale.localizedAppContext
 import features.qr.AndroidQrCodeScanRequester
 import features.importing.ImportOperation
@@ -38,13 +39,14 @@ import features.subscription.parseSubscriptionDeepLink
 import features.subscription.usecase.OutboundSubscriptionUpdateResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import system.AndroidDocumentLauncher
 import system.AndroidLauncherIcon
-import system.applyScreenshotProtection
 import system.setRecentTasksHidden
 import ui.feedback.AndroidToastTipNotifier
 
 class MainActivity : ComponentActivity() {
     private var pendingAutoConnect = false
+    private var overlayPermissionPending = false
 
     private val vpnPermissionRequester = AndroidVpnPermissionRequester {
         appString(R.string.error_vpn_permission_launcher_missing)
@@ -62,23 +64,23 @@ class MainActivity : ComponentActivity() {
         },
     )
 
-    private val resourceFilePicker = AndroidResourceFilePicker(
+    private val resourceFilePicker = AndroidDocumentLauncher<Array<String>>(
         missingLauncherMessage = {
             appString(R.string.error_resource_file_picker_missing)
         },
     )
 
-    private val logFileCreator = AndroidLogFileCreator(
+    private val logFileCreator = AndroidDocumentLauncher<String>(
         missingLauncherMessage = {
             appString(R.string.error_log_export_launcher_missing)
         },
     )
-    private val backupFileCreator = AndroidLogFileCreator(
+    private val backupFileCreator = AndroidDocumentLauncher<String>(
         missingLauncherMessage = {
             appString(R.string.error_backup_file_creator_missing)
         },
     )
-    private val outboundShareFileCreator = AndroidLogFileCreator(
+    private val outboundShareFileCreator = AndroidDocumentLauncher<String>(
         missingLauncherMessage = {
             appString(R.string.error_outbound_group_share_file_creator_missing)
         },
@@ -91,6 +93,22 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
         vpnPermissionRequester.complete(result.resultCode == RESULT_OK)
+    }
+
+    private val overlayPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) {
+        if (overlayPermissionPending) {
+            overlayPermissionPending = false
+            if (Settings.canDrawOverlays(this)) {
+                val overlay = (application as AsteriskApplication).connectionMonitorOverlay
+                if (!overlay.show(this)) {
+                    lifecycleScope.launch {
+                        AndroidToastTipNotifier(application).show(appString(R.string.monitor_overlay_open_failed))
+                    }
+                }
+            }
+        }
     }
 
     private val qrCodePermissionLauncher = registerForActivityResult(
@@ -127,6 +145,18 @@ class MainActivity : ComponentActivity() {
         outboundShareFileCreator.complete(uri)
     }
 
+    private fun requestConnectionOverlayPermission(): Boolean {
+        if (overlayPermissionPending) return true
+        overlayPermissionPending = true
+        val intent = Intent(
+            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+            Uri.fromParts("package", packageName, null),
+        )
+        if (runCatching { overlayPermissionLauncher.launch(intent) }.isSuccess) return true
+        overlayPermissionPending = false
+        return false
+    }
+
     private fun appString(@StringRes id: Int, vararg args: Any): String {
         val languageMode = (application as AsteriskApplication).stateStore.state.value.languageMode
         return applicationContext.localizedAppContext(languageMode).getString(id, *args)
@@ -139,7 +169,13 @@ class MainActivity : ComponentActivity() {
         )
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        if (overlayPermissionPending) outState.putBoolean(OverlayPermissionPendingKey, true)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
+        overlayPermissionPending = savedInstanceState?.getBoolean(OverlayPermissionPendingKey) == true
         super.onCreate(savedInstanceState)
         observeRecentTasksVisibility()
         observeScreenshotProtection()
@@ -184,7 +220,7 @@ class MainActivity : ComponentActivity() {
                     if (running) notifier.show(appString(R.string.proxy_service_started))
                 }
                 .onFailure { error ->
-                    notifier.showError(error, appString(R.string.sing_box_dashboard_start_failed))
+                    notifier.showStartFailure(error, RunModeVpnService)
                 }
         }
     }
@@ -204,10 +240,6 @@ class MainActivity : ComponentActivity() {
 
     private fun observeRecentTasksVisibility() {
         applyAppStateWhileStarted(AppState::hideRecentTasks) { value -> setRecentTasksHidden(value) }
-    }
-
-    private fun observeScreenshotProtection() {
-        applyAppStateWhileStarted(AppState::allowScreenshots) { value -> applyScreenshotProtection(value) }
     }
 
     private fun observeLauncherIconVisibility() {
@@ -290,13 +322,9 @@ class MainActivity : ComponentActivity() {
         qrCodeScanRequester.completeScan(null)
         qrCodeScanRequester.registerPermissionLauncher(null)
         qrCodeScanRequester.registerScanLauncher(null)
-        resourceFilePicker.complete(null)
         resourceFilePicker.registerLauncher(null)
-        logFileCreator.complete(null)
         logFileCreator.registerLauncher(null)
-        backupFileCreator.complete(null)
         backupFileCreator.registerLauncher(null)
-        outboundShareFileCreator.complete(null)
         outboundShareFileCreator.registerLauncher(null)
         super.onDestroy()
     }
@@ -326,12 +354,13 @@ class MainActivity : ComponentActivity() {
             App(
                 padding = WindowInsets.systemBars.union(WindowInsets.displayCutout).asPaddingValues(),
                 qrCodeScanner = qrCodeScanRequester::scan,
-                resourceFilePicker = { resourceFilePicker.pick() },
-                backupFilePicker = { resourceFilePicker.pick(BackupFileMimeTypes) },
-                backupFileCreator = backupFileCreator::create,
-                logFileCreator = logFileCreator::create,
-                outboundShareFileCreator = outboundShareFileCreator::create,
+                resourceFilePicker = { resourceFilePicker.request(arrayOf("*/*")) },
+                backupFilePicker = { resourceFilePicker.request(BackupFileMimeTypes) },
+                backupFileCreator = backupFileCreator::request,
+                logFileCreator = logFileCreator::request,
+                outboundShareFileCreator = outboundShareFileCreator::request,
                 requestVpnPermission = vpnPermissionRequester::request,
+                requestConnectionOverlayPermission = ::requestConnectionOverlayPermission,
             )
         }
     }
@@ -343,3 +372,5 @@ private val BackupFileMimeTypes = arrayOf(
     "text/json",
     "text/plain",
 )
+
+private const val OverlayPermissionPendingKey = "connectionOverlayPermissionPending"

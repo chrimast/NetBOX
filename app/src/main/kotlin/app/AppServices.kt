@@ -12,9 +12,10 @@ import engine.proxy.VpnPermissionRequester
 import engine.singbox.runtime.SingBoxRuntimeRepository
 import features.logs.CoreLogRepository
 import features.monitoring.MonitoringRepository
-import features.outbound.OutboundListProjectionCache
-import features.outbound.OutboundPingRuntimeRepository
-import features.outbound.OutboundRepository
+import features.monitoring.overlay.ConnectionMonitorOverlay
+import features.outbound.list.OutboundListProjectionCache
+import features.outbound.runtime.OutboundPingRuntimeRepository
+import features.outbound.usecase.OutboundRepository
 import features.resources.ResourceFileUpdateCoordinator
 import features.resources.ResourceFileUseCase
 import features.settings.usecase.SwitchRunModeUseCase
@@ -23,10 +24,9 @@ import features.enhancement.EnhancementModuleCoordinator
 import features.settings.usecase.RootBootScriptUseCase
 import features.settings.usecase.RootEbpfProbeUseCase
 import features.subscription.usecase.OutboundSubscriptionUpdater
-import features.subscription.usecase.SubscriptionInstallConfig
+import features.subscription.usecase.SubscriptionInstallConfigUseCase
 import kotlinx.coroutines.CoroutineScope
 import features.home.HomeServiceOperationState
-import system.AndroidNetworkInterfaceProvider
 import system.AndroidPackageProvider
 import system.AndroidRootShellGateway
 import system.AndroidUserSpaceProvider
@@ -39,12 +39,11 @@ internal data class AppServices(
     val rootAccess: AndroidRootShellGateway,
     val userSpaces: AndroidUserSpaceProvider,
     val packageCatalog: AndroidPackageProvider,
-    val networkInterfaces: AndroidNetworkInterfaceProvider,
     val resourceFileUseCase: ResourceFileUseCase,
     val resourceFileUpdateCoordinator: ResourceFileUpdateCoordinator,
     val appBackupUseCase: AppBackupUseCase,
     val outboundSubscriptionUpdater: OutboundSubscriptionUpdater,
-    val subscriptionInstallConfig: SubscriptionInstallConfig,
+    val subscriptionInstallConfig: SubscriptionInstallConfigUseCase,
     val qrCodeScanner: suspend () -> String?,
     val importFilePicker: suspend () -> Uri?,
     val singBoxRuntime: SingBoxRuntimeRepository,
@@ -52,8 +51,10 @@ internal data class AppServices(
     val outboundRepository: OutboundRepository,
     val outboundListProjectionCache: OutboundListProjectionCache,
     val monitoring: MonitoringRepository,
+    val connectionMonitorOverlay: ConnectionMonitorOverlay,
     val proxyServiceUseCase: ProxyServiceUseCase,
     val requestVpnPermission: VpnPermissionRequester,
+    val requestConnectionOverlayPermission: () -> Boolean,
     val switchRunModeUseCase: SwitchRunModeUseCase,
     val applyServiceControlUseCase: ApplyServiceControlUseCase,
     val enhancementModuleCoordinator: EnhancementModuleCoordinator,

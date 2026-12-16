@@ -41,6 +41,9 @@ internal class PluginNotFoundException(
     message: String,
 ) : FileNotFoundException(message)
 
+/** Latest release of the abox-plugin repository, which carries every plugin APK. */
+internal const val AboxPluginReleases = "https://github.com/Asterisk4Magisk/abox-plugin/releases/latest"
+
 /** Known plugin-backed outbound types, in display order. */
 internal object PluginOutbounds {
     val mieru = PluginRequirement(
@@ -61,6 +64,18 @@ internal object PluginOutbounds {
         displayName = "Juicity",
         downloadUrl = "https://github.com/xchacha20-poly1305/husi/releases?q=plugin-juicity",
     )
+    val sudoku = PluginRequirement(
+        outboundType = "sudoku",
+        pluginId = "sudoku-plugin",
+        displayName = "Sudoku",
+        downloadUrl = AboxPluginReleases,
+    )
+    val vless = PluginRequirement(
+        outboundType = "vless",
+        pluginId = "vless-plugin",
+        displayName = "VLESS (Xray)",
+        downloadUrl = AboxPluginReleases,
+    )
     val hysteria2 = PluginRequirement(
         outboundType = "hysteria2",
         pluginId = "hysteria2-plugin",
@@ -78,20 +93,27 @@ internal object PluginOutbounds {
     )
 
     /** Types that only exist as plugins. */
-    val pluginOnly: List<PluginRequirement> = listOf(mieru, shadowQuic, juicity)
+    val pluginOnly: List<PluginRequirement> = listOf(mieru, shadowQuic, juicity, sudoku)
 
-    /** Types the core also implements; they use the plugin only when the user switches them. */
+    /** Types the core also implements and for which the user can enable a plugin. */
     val switchable: List<PluginRequirement> = listOf(hysteria2, naive)
 
-    val all: List<PluginRequirement> = pluginOnly + switchable
+    val all: List<PluginRequirement> = pluginOnly + vless + switchable
 
     /**
      * The plugin that serves [outboundType], or null when the core serves it.
-     * [pluginProtocols] lists the switchable types moved to their plugin.
+     * [pluginProtocols] lists the enabled switchable implementations.
+     * VLESS uses its plugin automatically for outbounds with Xray-only features.
      */
-    fun requirementFor(outboundType: String, pluginProtocols: Collection<String>): PluginRequirement? =
-        pluginOnly.firstOrNull { requirement -> requirement.outboundType == outboundType }
+    fun requirementFor(
+        outboundType: String,
+        pluginProtocols: Collection<String>,
+        requiresVlessPlugin: () -> Boolean,
+    ): PluginRequirement? {
+        if (outboundType == vless.outboundType) return vless.takeIf { requiresVlessPlugin() }
+        return pluginOnly.firstOrNull { requirement -> requirement.outboundType == outboundType }
             ?: switchable.firstOrNull { requirement ->
                 requirement.outboundType == outboundType && outboundType in pluginProtocols
             }
+    }
 }

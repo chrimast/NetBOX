@@ -8,6 +8,8 @@ import android.content.Context
 import engine.proxy.LocalProxyRuntime
 import engine.proxy.ProxyEngineStartRequest
 import engine.proxy.ProxyEngineStatus
+import engine.proxy.ProxyStartRequirementException
+import engine.proxy.ReportedProxyStartException
 import engine.proxy.mode.AndroidModeProxyEngine
 import engine.root.config.prepareRootConfigBuildContext
 import engine.root.config.RootModeStartConfig
@@ -20,9 +22,11 @@ import engine.root.publication.rootRuntimeLayout
 import engine.root.runtime.RootEbpfFailureAnalyzer
 import engine.root.runtime.RootFailureReport
 import engine.root.runtime.RootFailureWatcher
+import engine.root.runtime.RootPrivateDnsException
 import engine.root.runtime.RootRuntimeBusyException
 import engine.root.runtime.RootRuntimeConflictException
 import engine.root.runtime.RootSupervisorController
+import engine.root.runtime.boundSnapshot
 import engine.root.runtime.toStableProxyEngineStatus
 import engine.singbox.runtime.restoreRootSingBoxMode
 import kotlinx.coroutines.flow.Flow
@@ -59,7 +63,7 @@ internal class RootModeEngine(
     }
 
     suspend fun resumeIfRunning(request: ProxyEngineStartRequest): ProxyEngineStatus? {
-        if (!rootAccess.hasRootAccess()) error(context.getString(definition.rootRequiredErrorResId))
+        if (!rootAccess.hasRootAccess()) throw ProxyStartRequirementException(context, definition.rootRequiredErrorResId)
         controller.preflightStart(definition.daemonMode, explicitRestart = false) ?: return null
         val restored = buildLocalProxyOptions(request)
         val confirmed = controller.preflightStart(definition.daemonMode, explicitRestart = false) ?: return null
@@ -74,7 +78,7 @@ internal class RootModeEngine(
         resumeAlreadyChecked: Boolean,
     ): ProxyEngineStatus {
         if (!resumeAlreadyChecked && !rootAccess.hasRootAccess()) {
-            error(context.getString(definition.rootRequiredErrorResId))
+            throw ProxyStartRequirementException(context, definition.rootRequiredErrorResId)
         }
         if (!explicitRestart) {
             if (!resumeAlreadyChecked) resumeIfRunning(request)?.let { return it }
@@ -105,6 +109,11 @@ internal class RootModeEngine(
             // example the launcher script refusing to run). Failures that happen after the
             // supervisor already reached `running` are picked up by RootFailureWatcher.
             val attempt = RootFailureWatcher.currentAttempt()
+            if (error is RootPrivateDnsException) {
+                if (RootFailureWatcher.claimTip(attempt)) throw error
+                throw ReportedProxyStartException(error.message.orEmpty(), error)
+            }
+            // Preserve the original cause even when diagnostic collection fails.
             val occurredAt = System.currentTimeMillis()
             val report = RootFailureReport.build(
                 context = context,
@@ -123,7 +132,7 @@ internal class RootModeEngine(
                 ),
                 expectedAttempt = attempt,
             )
-            throw IllegalStateException(
+            throw ReportedProxyStartException(
                 context.getString(definition.startFailedErrorResId, error.message.orEmpty()),
                 error,
             )
@@ -148,7 +157,7 @@ internal class RootModeEngine(
     }
 
     suspend fun reconfigureServiceControl(request: ProxyEngineStartRequest): Boolean {
-        if (!rootAccess.hasRootAccess()) error(context.getString(definition.rootRequiredErrorResId))
+        if (!rootAccess.hasRootAccess()) throw ProxyStartRequirementException(context, definition.rootRequiredErrorResId)
         val config = definition.buildConfig(context.prepareRootConfigBuildContext(request))
         require(config.asteriskdConfig.mode == definition.daemonMode)
         val wasRunning = controller.reconfigureServiceControl(config.root, config.asteriskdConfig)
@@ -176,6 +185,12 @@ internal class RootModeEngine(
             LocalProxyRuntime.clear()
             throw error
         }
+    }
+
+    internal suspend fun readStatus(): ProxyEngineStatus {
+        val snapshot = controller.status().boundSnapshot()
+            ?: return ProxyEngineStatus(running = false, runMode = runMode)
+        return controller.proxyStatus(snapshot, runMode, definition.daemonMode)
     }
 
     override suspend fun status(): ProxyEngineStatus {

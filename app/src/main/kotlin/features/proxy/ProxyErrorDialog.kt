@@ -27,8 +27,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import app.R
-import engine.root.runtime.ProxyErrorBus
-import engine.root.runtime.ProxyErrorExplanation
+import engine.proxy.ProxyErrorBus
+import engine.proxy.ProxyErrorExplanation
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -119,7 +119,7 @@ private fun ProxyErrorDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.proxy_error_dialog_title)) },
+        title = { Text(stringResource(explanation.titleRes)) },
         text = {
             Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                 Text(
@@ -161,7 +161,7 @@ private fun ProxyErrorDialog(
         confirmButton = {
             TextButton(onClick = {
                 copyToClipboard(context, copyPayload)
-                runCatching {
+                val _ = runCatching {
                     android.widget.Toast.makeText(context, copiedLabel, android.widget.Toast.LENGTH_SHORT).show()
                 }
             }) { Text(stringResource(R.string.proxy_error_dialog_copy)) }

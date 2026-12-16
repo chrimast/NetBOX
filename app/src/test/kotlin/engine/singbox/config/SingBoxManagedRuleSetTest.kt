@@ -85,7 +85,7 @@ class SingBoxManagedRuleSetTest {
     fun missingSeedsAndHostsAreOmittedAndRootStillCaches() {
         val hosts = temp.newFile("sample.hosts")
         val settings = state.copy(customResourceFiles = listOf(resource, CustomResourceFileState(43, hosts.name, resource.url)))
-        val managedRuleSets = compileManagedRuleSets(settings, listOf(hosts), emptyMap(), exposePorts = true)
+        val managedRuleSets = compileManagedRuleSets(settings, filesByName(settings, listOf(hosts), emptyMap()), emptyMap(), exposePorts = true)
         assertEquals(emptyList<SingBoxManagedRuleSet>(), managedRuleSets)
         val root = SingBoxConfigCompiler.compileGeneratedRoot(
             appState = settings.copy(enableResourceCoreAutoUpdate = false),
@@ -102,8 +102,21 @@ class SingBoxManagedRuleSetTest {
     ) = SingBoxConfigCompiler.compileGeneratedRoot(
         appState = settings,
         exposePorts = exposePorts,
-        managedRuleSets = compileManagedRuleSets(settings, listOf(seed), overrides, exposePorts),
+        managedRuleSets = compileManagedRuleSets(settings, filesByName(settings, listOf(seed), overrides), overrides, exposePorts),
     )
+
+    // Mirrors SingBoxConfigCompiler.generate: staged candidates replace the seed file of their resource.
+    private fun filesByName(
+        settings: AppState,
+        seeds: List<File>,
+        overrides: Map<Int, File>,
+    ): Map<String, File> {
+        val files = seeds.associateByTo(linkedMapOf()) { file -> file.name.lowercase() }
+        settings.customResourceFiles.forEach { custom ->
+            overrides[custom.id]?.takeIf { it.isFile && it.length() > 0L }?.let { files[custom.name.lowercase()] = it }
+        }
+        return files
+    }
 
     private fun JsonObject.ruleSet() =
         getValue("route").jsonObject.getValue("rule_set").jsonArray.single()

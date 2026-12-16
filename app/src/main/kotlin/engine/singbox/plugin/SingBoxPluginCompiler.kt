@@ -3,12 +3,15 @@
 
 package engine.singbox.plugin
 
+import app.ManagedTagKind
+import app.managedTagIdentityOrNull
 import engine.singbox.config.APP_DIRECT_OUTBOUND
 import engine.singbox.config.encodeSingBoxJson
 import engine.singbox.config.updated
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.addJsonObject
@@ -23,6 +26,7 @@ import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
 import utils.booleanOrNull
+import utils.decodePaddedBase64OrNull
 import utils.encodeUrlComponent
 import utils.intOrNull
 import utils.stringOrEmpty
@@ -51,7 +55,8 @@ private const val ValidationPort = 1
 /**
  * Replaces every plugin-backed outbound with stock pieces the core can run: a
  * SOCKS outbound to the plugin's loopback listener and, when the plugin cannot
- * dial the server itself, a `direct` inbound plus destination override.
+ * dial the server itself, a loopback inbound. XDRIVE uses SOCKS to preserve
+ * storage destinations, while fixed endpoints use a direct inbound with an override.
  *
  * A null [target] compiles for a core check only: no port is reserved and no
  * plan is produced.
@@ -67,20 +72,52 @@ internal fun compilePluginOutbounds(
     val inbounds = (root["inbounds"] as? JsonArray).orEmptyArray().toMutableList()
     val mappingRules = mutableListOf<JsonObject>()
 
+    fun addMapping(tag: String, port: Int, server: String, serverPort: Int, detour: String, socks: Boolean = false) {
+        inbounds += buildJsonObject {
+            put("type", if (socks) "socks" else "direct")
+            put("tag", tag)
+            put("listen", PluginSocksHost)
+            put("listen_port", port)
+        }
+        if (!socks) mappingRules += buildJsonObject {
+            putJsonArray("inbound") { add(tag) }
+            put("action", "route-options")
+            put("override_address", server)
+            put("override_port", serverPort)
+        }
+        mappingRules += buildJsonObject {
+            putJsonArray("inbound") { add(tag) }
+            put("outbound", detour)
+        }
+    }
+
     val compiledOutbounds = buildJsonArray {
         outbounds.forEach { element ->
             val outbound = element as? JsonObject
-            val type = (outbound?.get("type") as? JsonPrimitive)?.contentOrNull
-            val requirement = type?.let { outboundType ->
-                PluginOutbounds.requirementFor(outboundType, pluginProtocols)
-            }
-            if (outbound == null || requirement == null) {
+            if (outbound == null) {
                 add(element)
+                return@forEach
+            }
+            val type = outbound.stringOrEmpty("type")
+            val requirement = PluginOutbounds.requirementFor(type, pluginProtocols) {
+                outbound.xrayOnlyVlessFeatures().isNotEmpty()
+            }
+            if (requirement == null) {
+                // The built-in core serves vless: it must not see the Xray extension fields.
+                add(if (type == PluginOutbounds.vless.outboundType) outbound.withoutXrayVlessExtensions() else outbound)
                 return@forEach
             }
             val tag = outbound.stringOrEmpty("tag")
             require(tag.isNotBlank()) { "Plugin outbound needs a tag" }
             outbound.requireSupportedByPlugin(requirement, tag)
+            val landingDetour = if (managedTagIdentityOrNull(tag)?.kind == ManagedTagKind.OUTBOUND_GROUP_LANDING) {
+                require(outbound.supportsPluginGroupLanding(requirement)) {
+                    "Plugin landing outbound $tag has a dial path that cannot use the group member"
+                }
+                outbound.stringOrEmpty("detour").trim().also { detour ->
+                    require(detour.isNotEmpty()) { "Plugin landing outbound $tag needs a detour" }
+                }
+            } else null
             val server = outbound.stringOrEmpty("server")
             val serverPort = outbound.intOrNull("server_port") ?: 0
             require(server.isNotBlank() && serverPort in 1..65535) {
@@ -102,38 +139,38 @@ internal fun compilePluginOutbounds(
             if (target == null) return@forEach
             // A plugin that cannot hand sockets back is always mapped, or its
             // dials would loop into the tunnel.
-            val protectPath = target.protectPath?.takeIf { requirement.canSelfProtect }
+            val protectPath = target.protectPath?.takeIf { requirement.canSelfProtect && landingDetour == null }
             val mappingPort = if (protectPath == null) allocateLoopbackPort(usedPorts) else 0
+            val mappingUsesSocks = protectPath == null &&
+                requirement == PluginOutbounds.vless && outbound.usesXdriveTransport(tag)
+            val mappingTag = "$PluginMappingInboundPrefix${plans.size + 1}"
+            val extraPaths = if (landingDetour != null && requirement == PluginOutbounds.shadowQuic) {
+                outbound.sunnyQuicExtraPaths().mapIndexed { index, path ->
+                    val (host, port) = requireNotNull(path.pluginServerAddress())
+                    val listenPort = allocateLoopbackPort(usedPorts)
+                    addMapping("$mappingTag-path-${index + 1}", listenPort, host, port, landingDetour)
+                    joinAddress(PluginSocksHost, listenPort)
+                }
+            } else emptyList()
+            val pluginOutbound = if (extraPaths.isEmpty()) outbound else outbound.updated(
+                "extra_paths",
+                JsonArray(extraPaths.map(::JsonPrimitive)),
+            )
             plans += buildPluginOutboundPlan(
                 requirement = requirement,
-                outbound = outbound,
+                outbound = pluginOutbound,
                 tag = tag,
                 server = server,
                 serverPort = serverPort,
                 socksPort = socksPort,
                 mappingPort = mappingPort,
+                mappingUsesSocks = mappingUsesSocks,
                 workingDir = target.workingDir,
                 useProtect = protectPath != null,
                 protectPath = protectPath.orEmpty(),
             )
             if (protectPath == null) {
-                val mappingTag = "$PluginMappingInboundPrefix${plans.size}"
-                inbounds += buildJsonObject {
-                    put("type", "direct")
-                    put("tag", mappingTag)
-                    put("listen", PluginSocksHost)
-                    put("listen_port", mappingPort)
-                }
-                mappingRules += buildJsonObject {
-                    putJsonArray("inbound") { add(mappingTag) }
-                    put("action", "route-options")
-                    put("override_address", server)
-                    put("override_port", serverPort)
-                }
-                mappingRules += buildJsonObject {
-                    putJsonArray("inbound") { add(mappingTag) }
-                    put("outbound", APP_DIRECT_OUTBOUND)
-                }
+                addMapping(mappingTag, mappingPort, server, serverPort, landingDetour ?: APP_DIRECT_OUTBOUND, mappingUsesSocks)
             }
         }
     }
@@ -143,6 +180,24 @@ internal fun compilePluginOutbounds(
         compiled = compiled.updated("inbounds", JsonArray(inbounds)).withLeadingRouteRules(mappingRules)
     }
     return PluginCompiledConfig(compiled, plans)
+}
+
+internal fun JsonObject.supportsPluginGroupLanding(requirement: PluginRequirement): Boolean =
+    when (requirement) {
+        PluginOutbounds.shadowQuic -> sunnyQuicExtraPaths().all { path -> path.pluginServerAddress() != null }
+        PluginOutbounds.vless -> supportsVlessPluginGroupLanding()
+        else -> true
+    }
+
+private fun JsonObject.sunnyQuicExtraPaths(): List<String> =
+    if (stringOrEmpty("sub_protocol").equals("sunnyquic", ignoreCase = true)) textList(this, "extra_paths")
+    else emptyList()
+
+private fun String.pluginServerAddress(): Pair<String, Int>? {
+    val text = trim()
+    val host = text.substringBeforeLast(':', "").removeSurrounding("[", "]")
+    val port = text.substringAfterLast(':').toIntOrNull()?.takeIf { it in 1..65535 }
+    return if (host.isNotEmpty() && port != null) host to port else null
 }
 
 /** Options the plugin binary cannot honour fail the compile instead of being dropped. */
@@ -164,10 +219,15 @@ private fun JsonObject.requireSupportedByPlugin(requirement: PluginRequirement, 
         PluginOutbounds.naive -> require(booleanOrNull("quic") != true) {
             "NaiveProxy plugin outbound $tag does not support QUIC"
         }
+        // A reverse client publishes local services; a SOCKS hand-off has none.
+        PluginOutbounds.sudoku -> require((this["reverse"] as? JsonObject)?.get("routes").isEmptyValue()) {
+            "Sudoku plugin outbound $tag does not support reverse"
+        }
+        PluginOutbounds.vless -> requireSupportedByVlessPlugin(tag)
     }
 }
 
-private fun JsonElement?.isEmptyValue(): Boolean = when (this) {
+internal fun JsonElement?.isEmptyValue(): Boolean = when (this) {
     null -> true
     is JsonArray -> isEmpty()
     is JsonPrimitive -> contentOrNull.isNullOrBlank()
@@ -182,6 +242,7 @@ private fun buildPluginOutboundPlan(
     serverPort: Int,
     socksPort: Int,
     mappingPort: Int,
+    mappingUsesSocks: Boolean,
     workingDir: String,
     useProtect: Boolean,
     protectPath: String,
@@ -259,6 +320,56 @@ private fun buildPluginOutboundPlan(
             )
         }
 
+        PluginOutbounds.sudoku.outboundType -> {
+            val fileName = "sudoku_$socksPort.json"
+            PluginOutboundPlan(
+                requirement = requirement,
+                tag = tag,
+                socksPort = socksPort,
+                mappingPort = mappingPort,
+                commandArguments = listOf("-c", $$"${file:$$fileName}"),
+                files = listOf(
+                    PluginFile(
+                        fileName,
+                        buildSudokuConfig(
+                            outbound = outbound,
+                            tag = tag,
+                            socksPort = socksPort,
+                            // The plugin keeps the real server for Host/SNI and dials the mapping port.
+                            mappingAddress = if (useProtect) "" else dialAddress,
+                            protectPath = protect,
+                        ),
+                    ),
+                ),
+                environment = emptyMap(),
+            )
+        }
+
+        PluginOutbounds.vless.outboundType -> {
+            val fileName = "vless_$socksPort.json"
+            PluginOutboundPlan(
+                requirement = requirement,
+                tag = tag,
+                socksPort = socksPort,
+                mappingPort = mappingPort,
+                commandArguments = listOf("-c", $$"${file:$$fileName}"),
+                files = listOf(
+                    PluginFile(
+                        fileName,
+                        buildVlessConfig(
+                            outbound = outbound,
+                            tag = tag,
+                            socksPort = socksPort,
+                            mappingAddress = if (useProtect) "" else dialAddress,
+                            mappingUsesSocks = mappingUsesSocks,
+                            protectPath = protect,
+                        ),
+                    ),
+                ),
+                environment = emptyMap(),
+            )
+        }
+
         PluginOutbounds.naive.outboundType -> {
             val fileName = "naive_$socksPort.json"
             PluginOutboundPlan(
@@ -270,7 +381,7 @@ private fun buildPluginOutboundPlan(
                 files = listOf(
                     PluginFile(
                         fileName,
-                        buildNaiveConfig(outbound, dialAddress, socksPort, useProtect),
+                        buildNaiveConfig(outbound, socksPort, mappingPort),
                     ),
                 ),
                 environment = emptyMap(),
@@ -420,14 +531,18 @@ private fun buildShadowQuicConfig(
     val minimumMtu = outbound.intOrNull("min_mtu") ?: 0
     val keepAlive = outbound.intOrNull("keep_alive_interval") ?: 0
     val maxPaths = outbound.intOrNull("max_paths") ?: 0
+    val outboundTag = "proxy-$socksPort"
     return encodeSingBoxJson(
         buildJsonObject {
             putJsonObject("inbound") {
                 put("type", "socks")
+                put("tag", "socks-$socksPort")
                 put("bind-addr", "$PluginSocksHost:$socksPort")
+                put("default-outbound", outboundTag)
             }
             putJsonObject("outbound") {
                 put("type", if (isSunny) "sunnyquic" else "shadowquic")
+                put("tag", outboundTag)
                 put("addr", dialAddress)
                 put("username", username)
                 put("password", password)
@@ -437,7 +552,19 @@ private fun buildShadowQuicConfig(
                 }
                 put("initial-mtu", initialMtu)
                 if (minimumMtu > 0) put("min-mtu", minimumMtu)
-                put("congestion-control", outbound.stringOrEmpty("congestion_control").ifBlank { "bbr" })
+                val congestion = outbound.stringOrEmpty("congestion_control").ifBlank { "bbr" }
+                if (congestion.equals("brutal", ignoreCase = true)) {
+                    // Brutal takes the upload bandwidth in bit/s; its 10 Mbit/s default is never assumed.
+                    val upMbps = bandwidthValue(outbound, "brutal_up_mbps")
+                    require(upMbps != null && upMbps > 0) {
+                        "ShadowQUIC outbound $tag uses Brutal without an upload bandwidth"
+                    }
+                    putJsonObject("congestion-control") {
+                        putJsonObject("brutal") { put("bandwidth", upMbps * 1_000_000L) }
+                    }
+                } else {
+                    put("congestion-control", congestion)
+                }
                 if (keepAlive > 0) put("keep-alive-interval", keepAlive)
                 if (isSunny) {
                     val paths = textList(outbound, "extra_paths")
@@ -450,10 +577,12 @@ private fun buildShadowQuicConfig(
                     if (certPath.isNotBlank()) put("cert-path", certPath)
                 }
                 put("gso", outbound.booleanOrNull("gso") ?: false)
-                if (outbound.booleanOrNull("zero_rtt") == true) put("zero-rtt", true)
+                // Explicit: shadowquic turns zero-rtt and mtu-discovery on when they are absent.
+                put("zero-rtt", outbound.booleanOrNull("zero_rtt") ?: false)
                 if (outbound.booleanOrNull("udp_over_stream") == true) put("over-stream", true)
-                if (outbound.booleanOrNull("mtu_discovery") == true) {
-                    put("mtu-discovery", true)
+                val mtuDiscovery = outbound.booleanOrNull("mtu_discovery") ?: false
+                put("mtu-discovery", mtuDiscovery)
+                if (mtuDiscovery) {
                     if (!isSunny && outbound.booleanOrNull("blackhole_detection") == true) {
                         put("blackhole-detection", true)
                     }
@@ -502,6 +631,7 @@ private fun buildHysteria2Config(
                 textList(tls ?: JsonObject(emptyMap()), "alpn").takeIf { it.isNotEmpty() }?.let { alpns ->
                     putJsonArray("alpn") { alpns.forEach { item -> add(item) } }
                 }
+                hysteria2PinSha256(tls, tag)?.let { pin -> put("pinSHA256", pin) }
                 if (tlsFiles.ca.isNotBlank()) put("ca", tlsFiles.ca)
                 if (tlsFiles.clientCertificate.isNotBlank()) put("clientCertificate", tlsFiles.clientCertificate)
                 if (tlsFiles.clientKey.isNotBlank()) put("clientKey", tlsFiles.clientKey)
@@ -536,12 +666,85 @@ private fun buildHysteria2Config(
     )
 }
 
+/**
+ * Sudoku plugin config: the listener and dial target around a sing-box
+ * `sudoku` outbound (SUDOKU-ASCII/sudoku-sing-box shape). Only fields the
+ * plugin reads are copied, with editor strings coerced to JSON types.
+ */
+private fun buildSudokuConfig(
+    outbound: JsonObject,
+    tag: String,
+    socksPort: Int,
+    mappingAddress: String,
+    protectPath: String,
+): String {
+    val key = outbound.stringOrEmpty("key")
+    require(key.isNotBlank()) { "Sudoku outbound $tag needs a key" }
+    fun JsonObjectBuilder.copyString(source: JsonObject, name: String) {
+        source.stringOrEmpty(name).takeIf(String::isNotBlank)?.let { value -> put(name, value) }
+    }
+    fun JsonObjectBuilder.copyBoolean(source: JsonObject, name: String) {
+        if (source[name] == null || source.stringOrEmpty(name).isBlank()) return
+        val value = source.booleanOrNull(name)
+            ?: error("Sudoku outbound $tag has an invalid $name")
+        put(name, value)
+    }
+    fun JsonObjectBuilder.copyInt(name: String) {
+        if (outbound[name] == null || outbound.stringOrEmpty(name).isBlank()) return
+        val value = outbound.intOrNull(name) ?: error("Sudoku outbound $tag has an invalid $name")
+        put(name, value)
+    }
+    val sudoku = buildJsonObject {
+        put("type", "sudoku")
+        put("tag", tag)
+        put("server", outbound.stringOrEmpty("server"))
+        put("server_port", outbound.intOrNull("server_port") ?: 0)
+        put("key", key)
+        copyString(outbound, "aead")
+        copyInt("padding_min")
+        copyInt("padding_max")
+        copyString(outbound, "ascii")
+        val tables = textList(outbound, "custom_tables").ifEmpty { textList(outbound, "custom_table") }
+        if (tables.isNotEmpty()) putJsonArray("custom_tables") { tables.forEach { table -> add(table) } }
+        copyBoolean(outbound, "enable_pure_downlink")
+        copyString(outbound, "multiplex")
+        copyBoolean(outbound, "disable_http_mask")
+        listOf(
+            "http_mask_mode",
+            "http_mask_host",
+            "http_mask_path_root",
+            "http_mask_multiplex",
+            "http_mask_strategy",
+            "path_root",
+        ).forEach { name -> copyString(outbound, name) }
+        copyBoolean(outbound, "http_mask_tls")
+        (outbound["httpmask"] as? JsonObject)?.let { mask ->
+            putJsonObject("httpmask") {
+                put("disable", mask.booleanOrNull("disable") ?: false)
+                copyString(mask, "mode")
+                copyBoolean(mask, "tls")
+                copyString(mask, "host")
+                copyString(mask, "path_root")
+                copyString(mask, "multiplex")
+            }
+        }
+    }
+    return encodeSingBoxJson(
+        buildJsonObject {
+            put("listen", "$PluginSocksHost:$socksPort")
+            if (mappingAddress.isNotBlank()) put("dial", mappingAddress)
+            if (protectPath.isNotBlank()) put("protect_path", protectPath)
+            put("log_level", "warn")
+            put("outbound", sudoku)
+        },
+    )
+}
+
 /** NaiveProxy plugin config: Chromium-style JSON with a socks listener. */
 private fun buildNaiveConfig(
     outbound: JsonObject,
-    dialAddress: String,
     socksPort: Int,
-    useProtect: Boolean,
+    mappingPort: Int,
 ): String {
     val tls = outbound["tls"] as? JsonObject
     val username = outbound.stringOrEmpty("username")
@@ -549,8 +752,6 @@ private fun buildNaiveConfig(
     val proxyHost = tls?.stringOrEmpty("server_name").orEmpty()
         .ifBlank { outbound.stringOrEmpty("server") }
         .removeSurrounding("[", "]")
-    val dialHost = dialAddress.substringBeforeLast(':').removeSurrounding("[", "]")
-    val dialPort = dialAddress.substringAfterLast(':').toIntOrNull() ?: 443
     val credentials = if (username.isBlank() && password.isBlank()) {
         ""
     } else {
@@ -571,17 +772,29 @@ private fun buildNaiveConfig(
     return encodeSingBoxJson(
         buildJsonObject {
             put("listen", "socks://$PluginSocksHost:$socksPort")
-            put("proxy", "https://$credentials$urlHost:$dialPort")
-            if (!useProtect) {
-                // Keep TLS verification on the domain while dialing the mapping port.
-                put("host-resolver-rules", "MAP $proxyHost $dialHost")
-            }
+            put("proxy", "https://$credentials$urlHost:$mappingPort")
+            // Keep TLS verification on the domain while dialing the mapping port.
+            put("host-resolver-rules", "MAP $proxyHost $PluginSocksHost")
             outbound.intOrNull("insecure_concurrency")?.takeIf { it > 1 }?.let { concurrency ->
                 put("insecure-concurrency", concurrency)
             }
             if (extraHeaders.isNotEmpty()) put("extra-headers", extraHeaders.joinToString("\r\n"))
         },
     )
+}
+
+/**
+ * `tls.certificate_sha256` (base64 SHA-256 of the whole certificate, as a
+ * link's pinSHA256 imports it) in hysteria's hex form. Hysteria pins one
+ * certificate, so several pins fail instead of losing the others.
+ */
+private fun hysteria2PinSha256(tls: JsonObject?, tag: String): String? {
+    val pins = tls?.let { textList(it, "certificate_sha256") }.orEmpty()
+    if (pins.isEmpty()) return null
+    require(pins.size == 1) { "Hysteria2 plugin outbound $tag supports one certificate_sha256" }
+    val digest = pins.single().decodePaddedBase64OrNull()
+    require(digest != null && digest.size == 32) { "Hysteria2 outbound $tag has an invalid certificate_sha256" }
+    return digest.joinToString("") { byte -> "%02x".format(byte) }
 }
 
 private fun bandwidthValue(outbound: JsonObject, key: String): Int? =
@@ -603,7 +816,7 @@ internal fun mieruMultiplexingLevel(value: String): String? = when (value.trim()
 }
 
 /** Accepts a JSON array (imported config) or a comma/space/newline separated string (editor). */
-private fun textList(outbound: JsonObject, key: String): List<String> {
+internal fun textList(outbound: JsonObject, key: String): List<String> {
     val element = outbound[key]
     if (element is JsonArray) {
         return element.mapNotNull { item -> (item as? JsonPrimitive)?.contentOrNull }

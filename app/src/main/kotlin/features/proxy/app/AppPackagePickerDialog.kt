@@ -69,7 +69,7 @@ internal fun AppPackagePickerAction(
     if (showPicker) {
         AppPackagePickerDialog(
             initialValues = values,
-            excludedPackageName = if (excludeSelf) LocalContext.current.packageName else "",
+            excludedPackageName = if (excludeSelf) LocalContext.current.applicationContext.packageName else "",
             onDismissRequest = { showPicker = false },
             onConfirm = { nextValues ->
                 showPicker = false

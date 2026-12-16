@@ -11,6 +11,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.IBinder
 import androidx.core.content.ContextCompat
@@ -24,6 +25,7 @@ import engine.singbox.runtime.SingBoxProxiesState
 import engine.singbox.runtime.SingBoxTrafficSample
 import engine.vpn.AndroidLibboxRuntime
 import features.logs.AndroidAppLogger
+import features.quicksettings.RootQuickSettingsOperationService
 import io.nekohasekai.libbox.StatusMessage
 import java.math.BigInteger
 import kotlinx.coroutines.CancellationException
@@ -38,6 +40,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.channels.awaitClose
 import system.AndroidLauncherIcon
+import system.ScreenInteractiveObserver
 import utils.toReadableBytes
 import kotlin.time.Duration.Companion.milliseconds
 
@@ -64,6 +67,7 @@ class SingBoxTrafficStatsNotificationService : Service() {
     private val screenObserver = ScreenInteractiveObserver(this, ::onScreenInteractiveChanged)
     private val notificationManager by lazy { getSystemService(NotificationManager::class.java) }
     private val speedIcon by lazy { TrafficSpeedNotificationIcon(resources.displayMetrics.density) }
+    private val stopProxyIntent by lazy { RootQuickSettingsOperationService.stopFromNotificationIntent(this) }
     private val contentIntent by lazy {
         PendingIntent.getActivity(
             this,
@@ -218,7 +222,7 @@ class SingBoxTrafficStatsNotificationService : Service() {
                 override fun onConnections(connections: SingBoxConnectionsState) = Unit
             },
         )
-        client.connect()
+        client.connectStatusOnly()
         awaitClose { client.disconnect() }
     }
 
@@ -256,6 +260,13 @@ class SingBoxTrafficStatsNotificationService : Service() {
             .setContentText(content.summary)
             .setStyle(Notification.BigTextStyle().bigText(content.expandedText))
             .setContentIntent(contentIntent)
+            .addAction(
+                Notification.Action.Builder(
+                    Icon.createWithResource(this, R.drawable.ic_qs_proxy),
+                    getString(R.string.home_service_stop),
+                    stopProxyIntent,
+                ).build(),
+            )
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setLocalOnly(true)
@@ -359,8 +370,22 @@ internal class TrafficStatsAccumulator(
     private val speedSamples = ArrayDeque<TrafficSpeedSample>(TrafficSpeedWindowSamples)
 
     fun accept(sample: SingBoxTrafficSample): TrafficStatsSnapshot {
-        totalUp = sample.totalUp ?: (totalUp + sample.up)
-        totalDown = sample.totalDown ?: (totalDown + sample.down)
+        // A reload can reset the core's counters without closing the status stream.
+        val nextUp = sample.totalUp ?: (totalUp + sample.up.coerceAtLeast(0L))
+        val nextDown = sample.totalDown ?: (totalDown + sample.down.coerceAtLeast(0L))
+        val invalidDelta = sample.up < 0L || sample.down < 0L
+        if (invalidDelta || nextUp < totalUp || nextDown < totalDown) speedSamples.clear()
+        totalUp = nextUp
+        totalDown = nextDown
+        if (invalidDelta) {
+            // Keep the reset interval out of the moving average.
+            return TrafficStatsSnapshot(
+                upSpeed = sample.up.coerceAtLeast(0L),
+                downSpeed = sample.down.coerceAtLeast(0L),
+                totalUp = totalUp,
+                totalDown = totalDown,
+            )
+        }
         if (speedSamples.size == TrafficSpeedWindowSamples) speedSamples.removeFirst()
         speedSamples.addLast(TrafficSpeedSample(up = sample.up, down = sample.down))
         return TrafficStatsSnapshot(

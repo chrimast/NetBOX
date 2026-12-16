@@ -3,6 +3,9 @@
 
 package features.outbound
 
+import features.outbound.model.OutboundImportFormat
+import features.outbound.usecase.importer.OutboundImportPipeline
+import features.outbound.usecase.importer.containsMihomoProviders
 import features.importing.ImportIssueReason
 import features.importing.ImportLimitException
 import features.importing.MaxImportBytes

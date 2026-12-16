@@ -5,13 +5,16 @@ package features.singbox
 
 import app.modes.SingBoxProxyLayoutAuto
 import app.modes.SingBoxProxyLayoutDouble
+import app.AppState
 import app.modes.SingBoxProxyLayoutMultiple
 import app.modes.SingBoxProxyLayoutSingle
 import app.modes.SingBoxProxySortDefault
 import app.modes.SingBoxProxySortDelay
 import app.modes.SingBoxProxySortName
+import app.selectableManagedOutbounds
+import app.outboundSelectionTag
+import engine.singbox.config.APP_DIRECT_OUTBOUND
 import engine.singbox.config.APP_GLOBAL_SELECTOR
-import engine.singbox.runtime.SingBoxDelayResult
 import engine.singbox.runtime.SingBoxProxiesState
 import engine.singbox.runtime.SingBoxProxyGroup
 
@@ -22,9 +25,8 @@ internal enum class SingBoxProxyDelayStatus {
     Failed,
 }
 
-internal fun didSingBoxProxyDelayTestSucceed(result: SingBoxDelayResult): Boolean {
-    return result.firstDelay != null
-}
+internal fun singBoxProxyNodeGridItemKey(name: String, index: Int, delaySortEnabled: Boolean, groupName: String): String =
+    if (delaySortEnabled) "delay-slot:${groupName.length}:$groupName:$index" else "node:${groupName.length}:$groupName:$name"
 
 internal fun resolveSingBoxProxyDelayStatus(
     nodeName: String,
@@ -48,6 +50,40 @@ internal fun resolveSingBoxProxyDelayStatus(
         delay != null -> SingBoxProxyDelayStatus.Failed
         else -> SingBoxProxyDelayStatus.NotTested
     }
+}
+
+/**
+ * Resolves any managed tag (node, group, selector, direct) to the name the
+ * user sees, so a selector that points at a group still reads as a name.
+ */
+internal fun managedOutboundAlias(state: AppState, tag: String?): String? {
+    if (tag.isNullOrBlank()) return null
+    // Direct/global carry their tag as label; callers substitute a localized
+    // name for those two, so never return the raw tag here.
+    if (tag == APP_DIRECT_OUTBOUND || tag == APP_GLOBAL_SELECTOR) return null
+    val outboundTag = state.outboundSelectionTag(tag)
+    return selectableManagedOutbounds(state)
+        .firstOrNull { choice -> choice.tag == outboundTag }
+        ?.label
+        ?.takeIf { label -> label.isNotBlank() }
+}
+
+/**
+ * Follows the global selector down through nested groups to the node that
+ * actually carries traffic. The runtime names nodes by their managed tag.
+ */
+internal fun activeSingBoxNodeTag(proxies: SingBoxProxiesState): String? {
+    val groups = proxies.groups
+    val root = groups.firstOrNull { group -> group.name == APP_GLOBAL_SELECTOR } ?: groups.firstOrNull()
+    var name = root?.now?.takeIf { it.isNotBlank() } ?: return null
+    // Nesting is shallow, so a linear lookup per level beats building a map on every snapshot;
+    // the hop limit stops a selector cycle.
+    repeat(groups.size) {
+        val group = groups.firstOrNull { candidate -> candidate.name == name } ?: return name
+        val next = group.now.takeIf { it.isNotBlank() && it != name } ?: return name
+        name = next
+    }
+    return name
 }
 
 internal fun prioritizeGlobalSingBoxProxyGroup(

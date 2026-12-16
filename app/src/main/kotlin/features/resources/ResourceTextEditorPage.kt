@@ -3,14 +3,15 @@
 
 package features.resources
 
-import ui.layout.codeEditorShowsSupportingContent
+import ui.layout.CodeEditorFocusLayout
+import ui.layout.rememberCodeEditorFocusState
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -19,7 +20,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -46,7 +46,10 @@ import features.singbox.SingBoxCodeEditorState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import app.R
+import ui.components.AsteriskCodeActionButton
+import ui.components.AsteriskCodeSearchHost
 import ui.components.EditorPageScaffold
+import ui.components.rememberAsteriskCodeSearchState
 import ui.theme.AsteriskMotion
 import ui.theme.AsteriskShapeTokens
 import ui.icons.AsteriskIcons as Icons
@@ -67,7 +70,7 @@ internal fun ResourceTextEditorPage(
     val isHosts = file?.name?.isHostsResource() == true
     val editorState = remember(resourceId) { SingBoxCodeEditorState("") }
     var loadState by remember(resourceId) {
-        mutableStateOf<ResourceTextEditorLoadState>(ResourceTextEditorLoadState.Loading)
+        mutableStateOf(ResourceTextEditorLoadState.Loading)
     }
     var saving by remember(resourceId) { mutableStateOf(false) }
     var loadedSnapshot by remember(resourceId) {
@@ -81,7 +84,7 @@ internal fun ResourceTextEditorPage(
     val saveFailedMessage = stringResource(if (isHosts) R.string.settings_resource_hosts_editor_save_failed else R.string.settings_resource_json_editor_save_failed)
     val invalidHostsMessage = stringResource(R.string.settings_resource_hosts_editor_invalid)
     val invalidRuleSetMessage = stringResource(R.string.settings_resource_json_editor_invalid_rule_set)
-    val changedMessage = stringResource(R.string.settings_resource_json_editor_changed)
+    val changedMessage = stringResource(R.string.settings_resource_editor_changed)
     val savedMessage = stringResource(
         R.string.settings_resource_json_editor_saved,
         file?.name.orEmpty(),
@@ -122,6 +125,14 @@ internal fun ResourceTextEditorPage(
         }
     }
 
+    val codeSearch = rememberAsteriskCodeSearchState()
+    val editorFocus = rememberCodeEditorFocusState(
+        editorFocused = editorState.isFocused,
+        clearEditorFocus = editorState::clearFocus,
+        searchActive = codeSearch.active,
+        backEnabled = !saving,
+    )
+
     fun formatCurrentJson() {
         runCatching { formatJsonRuleSet(editorState.snapshotText()) }
             .onSuccess(editorState::replaceText)
@@ -155,14 +166,22 @@ internal fun ResourceTextEditorPage(
                 val fallback = (error as? InvalidJsonRuleSetStructureException)
                     ?.reason
                     ?.let(validationMessages::getValue)
-                    ?: if (error is InvalidHostsResourceException) {
-                        invalidHostsMessage.format(error.lineNumber)
-                    } else if (error is InvalidSingBoxJsonRuleSetException) {
-                        invalidRuleSetMessage
-                    } else if (error is features.resources.runtime.ResourceFileChangedException) {
-                        changedMessage
-                    } else {
-                        saveFailedMessage
+                    ?: when (error) {
+                        is InvalidHostsResourceException -> {
+                            invalidHostsMessage.format(error.lineNumber)
+                        }
+
+                        is InvalidSingBoxJsonRuleSetException -> {
+                            invalidRuleSetMessage
+                        }
+
+                        is features.resources.runtime.ResourceFileChangedException -> {
+                            changedMessage
+                        }
+
+                        else -> {
+                            saveFailedMessage
+                        }
                     }
                 services.tipNotifier.showError(
                     error = error,
@@ -175,58 +194,74 @@ internal fun ResourceTextEditorPage(
         }
     }
 
-    EditorPageScaffold(
-        outerPadding = padding,
-        isWideScreen = isWideScreen,
-        title = {
-            Column {
-                Text(stringResource(if (isHosts) R.string.settings_resource_hosts_editor_title else R.string.settings_resource_json_editor_title))
-                Text(
-                    file?.name ?: stringResource(if (isHosts) R.string.settings_resource_hosts_editor_summary else R.string.settings_resource_json_editor_summary),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
+    AsteriskCodeSearchHost(
+        state = codeSearch,
+        modifier = Modifier.fillMaxSize(),
+        enabled = loadState == ResourceTextEditorLoadState.Ready && !saving,
+        editorTools = if (isHosts) null else { searchButton ->
+            searchButton()
+            AsteriskCodeActionButton(
+                icon = Icons.Rounded.AutoFixHigh,
+                label = stringResource(R.string.settings_resource_json_editor_format),
+                onClick = ::formatCurrentJson,
+            )
         },
-        saving = saving,
-        saveEnabled = loadState == ResourceTextEditorLoadState.Ready,
-        onBack = navigator::pop,
-        onSave = ::save,
-    ) { contentPadding ->
-        AnimatedContent(
-            targetState = loadState,
-            transitionSpec = transitionSpec,
-            label = "resource-text-editor-state",
-            modifier = Modifier.fillMaxSize().padding(contentPadding),
-        ) { state ->
-            when (state) {
-                ResourceTextEditorLoadState.Loading -> ResourceTextEditorMessage {
-                    CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.dp)
-                    Spacer(Modifier.height(12.dp))
-                    Text(stringResource(if (isHosts) R.string.settings_resource_hosts_editor_loading else R.string.settings_resource_json_editor_loading))
-                }
-                ResourceTextEditorLoadState.Unavailable -> ResourceTextEditorMessage {
-                    Icon(
-                        Icons.Rounded.ErrorOutline,
-                        contentDescription = null,
-                        modifier = Modifier.size(40.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.height(8.dp))
+    ) { searchButton, editorModifier, backdrop ->
+        EditorPageScaffold(
+            outerPadding = padding,
+            isWideScreen = isWideScreen,
+            title = {
+                Column {
+                    Text(stringResource(if (isHosts) R.string.settings_resource_hosts_editor_title else R.string.settings_resource_json_editor_title))
                     Text(
-                        stringResource(if (isHosts) R.string.settings_resource_hosts_editor_missing else R.string.settings_resource_json_editor_missing),
+                        file?.name ?: stringResource(R.string.settings_resource_json_editor_summary),
+                        style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                ResourceTextEditorLoadState.Ready -> Column(
-                    modifier = Modifier.fillMaxSize().padding(bottom = 12.dp),
-                ) {
-                    AnimatedVisibility(
-                        visible = codeEditorShowsSupportingContent(editorState.isFocused),
-                        enter = AsteriskMotion.contentEnter(),
-                        exit = AsteriskMotion.contentExit(),
-                    ) {
-                        Column {
+            },
+            saving = saving,
+            saveEnabled = loadState == ResourceTextEditorLoadState.Ready,
+            onBack = {
+                when {
+                    codeSearch.active -> codeSearch.close()
+                    editorFocus.expanded -> editorFocus.exit()
+                    else -> navigator.pop()
+                }
+            },
+            onSave = ::save,
+            backdrop = backdrop,
+            actions = { if (isHosts) searchButton() },
+        ) { contentPadding ->
+            AnimatedContent(
+                targetState = loadState,
+                transitionSpec = transitionSpec,
+                label = "resource-text-editor-state",
+                modifier = Modifier.fillMaxSize().padding(contentPadding),
+            ) { state ->
+                when (state) {
+                    ResourceTextEditorLoadState.Loading -> ResourceTextEditorMessage {
+                        CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.height(12.dp))
+                        Text(stringResource(if (isHosts) R.string.settings_resource_hosts_editor_loading else R.string.settings_resource_json_editor_loading))
+                    }
+                    ResourceTextEditorLoadState.Unavailable -> ResourceTextEditorMessage {
+                        Icon(
+                            Icons.Rounded.ErrorOutline,
+                            contentDescription = null,
+                            modifier = Modifier.size(40.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            stringResource(if (isHosts) R.string.settings_resource_hosts_editor_missing else R.string.settings_resource_json_editor_missing),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    ResourceTextEditorLoadState.Ready -> CodeEditorFocusLayout(
+                        expanded = editorFocus.expanded,
+                        modifier = Modifier.fillMaxSize().padding(bottom = 12.dp).consumeWindowInsets(contentPadding),
+                        supportingContent = {
                             Text(
                                 stringResource(if (isHosts) R.string.settings_resource_hosts_editor_content else R.string.settings_resource_json_editor_content),
                                 style = MaterialTheme.typography.titleMedium,
@@ -266,37 +301,22 @@ internal fun ResourceTextEditorPage(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(top = 2.dp, bottom = 8.dp),
                             )
-                        }
-                    }
-                    Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
+                        },
+                    ) { modifier ->
                         if (isHosts) {
                             HostsCodeEditor(
                                 state = editorState,
                                 readOnly = saving,
-                                modifier = Modifier.fillMaxSize(),
+                                modifier = modifier.then(editorModifier),
+                                searchState = codeSearch,
                             )
                         } else {
                             JsonCodeEditor(
                                 state = editorState,
                                 readOnly = saving,
-                                modifier = Modifier.fillMaxSize(),
+                                modifier = modifier.then(editorModifier),
+                                searchState = codeSearch,
                             )
-                        }
-                        if (!isHosts) Surface(
-                            modifier = Modifier.align(Alignment.BottomEnd).padding(8.dp),
-                            shape = AsteriskShapeTokens.InnerContainer,
-                            color = MaterialTheme.colorScheme.primaryContainer,
-                            tonalElevation = 3.dp,
-                        ) {
-                            IconButton(onClick = ::formatCurrentJson, enabled = !saving) {
-                                Icon(
-                                    Icons.Rounded.AutoFixHigh,
-                                    contentDescription = stringResource(
-                                        R.string.settings_resource_json_editor_format,
-                                    ),
-                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                )
-                            }
                         }
                     }
                 }

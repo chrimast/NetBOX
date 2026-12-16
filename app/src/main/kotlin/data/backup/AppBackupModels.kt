@@ -56,8 +56,9 @@ internal data class AppBackupSettings(
     val hideRecentTasks: Boolean = BackupDefaults.hideRecentTasks,
     val allowScreenshots: Boolean = BackupDefaults.allowScreenshots,
     val hideLauncherIcon: Boolean = BackupDefaults.hideLauncherIcon,
-    val mainSwitchLocation: Int = BackupDefaults.mainSwitchLocation,
     val autoHideNavigationBar: Boolean = BackupDefaults.autoHideNavigationBar,
+    val navigationBarStyle: Int = BackupDefaults.navigationBarStyle,
+    val mainSwitchLocation: Int = BackupDefaults.mainSwitchLocation,
     val outboundListLayout: Int = BackupDefaults.outboundListLayout,
     val outboundListSort: Int = BackupDefaults.outboundListSort,
     val selectorSelections: Map<String, String> = BackupDefaults.selectorSelections,
@@ -189,10 +190,14 @@ internal data class AppBackupOutboundGroup(
     val id: Int = 0,
     val name: String = "",
     val url: String = "",
+    val aliasFilter: String = "",
     val userAgent: String = "",
     val detour: String = "",
+    val landing: String = "",
     val updateInterval: String = "",
-    val hwid: String = "",
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val hwid: String? = null,
+    val requestHeaders: Map<String, String>? = null,
     val updateViaProxy: Boolean = false,
     val ageSecretKey: String = "",
     val enabled: Boolean = true,
@@ -244,6 +249,8 @@ internal data class AppBackupSelector(
     val interruptExistConnections: Boolean = true,
     val fallbackEnabled: Boolean = false,
     val fallbackMaxDelay: String = "",
+    val nodeNameRegex: String = "",
+    val matchOutboundGroupIds: List<Int>? = null,
 )
 
 @Serializable

@@ -8,7 +8,8 @@ import features.resources.runtime.withScannedResourceFiles
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import ui.components.SectionedLazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
@@ -40,6 +41,7 @@ import app.R
 import app.ResourceFileKind
 import app.ResourceFilesStatus
 import app.collectAppState
+import app.customResourceReferenceCounts
 import app.navigation.Route
 import app.nextAvailableCustomResourceFileId
 import app.resourceFileUpdateSource
@@ -48,11 +50,23 @@ import app.withRemovedManagedResourceFiles
 import features.resources.runtime.ResourceFileBatchDownloadFailedException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
+import sh.calvin.reorderable.ReorderableItem
+import ui.layout.pageReadableWidth
 import ui.components.AsteriskScaffold
 import ui.components.AsteriskTopAppBar
+import ui.components.SectionedLazyColumn
+import ui.components.animateDraggedCardLift
+import ui.components.draggedCardLift
+import ui.components.longPressReorderDragHandle
+import ui.components.rememberAsteriskReorderableLazyGridState
+import ui.components.rememberAsteriskReorderableLazyListState
+import ui.components.verticalReorderScrollThresholdPadding
+import ui.components.rememberReorderPreview
+import ui.components.reorderByIds
 import ui.layout.pageContentPaddingWithCutout
 import ui.layout.pageListPadding
 import ui.text.formatTemplate
+import ui.theme.AsteriskShapeTokens
 import kotlin.coroutines.cancellation.CancellationException
 import ui.icons.AsteriskIcons as Icons
 
@@ -85,6 +99,7 @@ fun ResourceManagementPage(
     var returnToSourceAfterCatalogHidden by remember { mutableStateOf(false) }
     val showCustomResourceFileDialog = remember { mutableStateOf(false) }
     var editingCustomResourceFile by remember { mutableStateOf<CustomResourceFileState?>(null) }
+    var previewingCustomResourceFile by remember { mutableStateOf<CustomResourceFileState?>(null) }
     val customResourceFileNameState = rememberTextFieldState()
     val customResourceFileUrlState = rememberTextFieldState()
     val editCustomResourceFileNameState = rememberTextFieldState()
@@ -411,6 +426,14 @@ fun ResourceManagementPage(
     }
 
     val overview = reduceResourceOverview(status, appState.customResourceFiles)
+    val referenceCounts = remember(
+        appState.routeRules,
+        appState.dnsRules,
+        appState.dnsServers,
+        appState.tunBypassRuleSetTags,
+    ) {
+        appState.customResourceReferenceCounts()
+    }
     val lastUpdatedAtMillis = (
         ResourceFileKind.entries.map { kind -> status.statusOf(kind).updatedAtMillis } +
             status.customResourceFiles.map { file -> file.status.updatedAtMillis }
@@ -452,158 +475,303 @@ fun ResourceManagementPage(
             isWideScreen = isWideScreen,
         )
         val listPadding = pageListPadding(contentPadding)
-
-        SectionedLazyColumn(
-            contentPadding = listPadding,
-            itemSpacing = 10.dp,
-        ) {
-            item(key = "resource_overview") {
-                ResourceOverviewCard(
-                    overview = overview,
-                    sourceOptions = sourceOptions,
-                    selectedSource = appState.resourceFileSource,
-                    lastUpdatedAtMillis = lastUpdatedAtMillis,
-                    updating = updateQueueState.isBusy,
-                    actionsEnabled = !resourceActionRunning,
-                    onSourceChange = { index ->
-                        if (index == ResourceFileSourceCustom) {
-                            openCustomSourceEditor()
-                        } else {
-                            updateAppState { state -> state.copy(resourceFileSource = index) }
-                        }
-                    },
-                    onUpdate = {
-                        resourceFileUpdateCoordinator.enqueue(
-                            ResourceFileUpdateRequest.All(
-                                source = appState.resourceFileUpdateSource(),
-                                options = appState.resourceFileUpdateOptions(),
-                                customResourceFiles = appState.customResourceFiles.toList(),
-                            ),
-                        )
-                    },
-                    onCancel = resourceFileUpdateCoordinator::cancelAll,
-                    onSettings = { showResourceAutoUpdateSheet = true },
-                )
-            }
-            sectionTitleItem(key = "resource_core_section") {
-                ResourceSectionTitle(stringResource(R.string.settings_resource_files_core_files))
-            }
-            item(key = ResourceFileKind.SingBoxCore.fileName) {
-                val kind = ResourceFileKind.SingBoxCore
-                ResourceFileCard(
-                    fileName = kind.displayName,
-                    status = status.statusOf(kind),
-                    updateState = updateQueueState.displayStateOf(
-                        ResourceFileUpdateTarget.BuiltIn(kind),
+        val useResourceGrid = useWideResourceLayout()
+        val builtInFiles = ResourceFileKind.entries.filter { useResourceGrid || it != ResourceFileKind.SingBoxCore }
+        val customFiles = appState.customResourceFiles
+        val reorderEnabled = customFiles.size > 1 && !resourceActionRunning
+        val preview = rememberReorderPreview(
+            items = customFiles,
+            key = CustomResourceFileState::id,
+            enabled = reorderEnabled,
+        ) { orderedIds ->
+            updateAppState { state ->
+                state.copy(
+                    customResourceFiles = state.customResourceFiles.reorderByIds(
+                        orderedIds,
+                        CustomResourceFileState::id,
                     ),
-                    actionsEnabled = !resourceActionRunning,
-                    description = stringResource(R.string.settings_resource_files_root_only),
-                    onReplace = {
-                        runResourceFileAction(
-                            action = {
-                                services.replaceSingBoxCore(
-                                    currentState = { stateStore.state.value },
-                                    onRootStopped = { updateAppState { it.copy(proxyRunning = false) } },
-                                )
-                            },
-                            successMessage = replacedMessage.formatTemplate("name" to kind.displayName),
-                        )
-                    },
-                    onRestore = {
-                        runResourceFileAction(
-                            action = {
-                                services.restoreSharedSingBoxCore(
-                                    state = appState,
-                                    onRootStopped = { updateAppState { it.copy(proxyRunning = false) } },
-                                )
-                            },
-                            successMessage = restoredMessage.formatTemplate("name" to kind.displayName),
-                        )
-                    },
                 )
             }
-            sectionTitleItem(key = "resource_rules_section") {
-                ResourceSectionTitle(stringResource(R.string.settings_resource_files_files))
-            }
-            ResourceFileKind.entries.filterNot { it == ResourceFileKind.SingBoxCore }.forEach { kind ->
-                item(key = kind.fileName) {
-                    ResourceFileCard(
-                        fileName = kind.displayName,
-                        status = status.statusOf(kind),
-                        updateState = updateQueueState.displayStateOf(
-                            ResourceFileUpdateTarget.BuiltIn(kind),
-                        ),
-                        actionsEnabled = !resourceActionRunning,
-                        onUpdate = { updateResourceFile(kind) },
-                        onReplace = {
-                            runResourceFileAction(
-                                action = { resourceFileUseCase.replace(kind, appState.customResourceFiles) },
-                                successMessage = replacedMessage.formatTemplate("name" to kind.displayName),
+            true
+        }
+        val listState = rememberLazyListState()
+        val gridState = rememberLazyGridState()
+        val gridReorderState = if (useResourceGrid) {
+            rememberAsteriskReorderableLazyGridState(
+                lazyGridState = gridState,
+                itemCount = preview.items.size,
+                // Overview and both section titles precede the custom cards.
+                indexOffset = 3 + builtInFiles.size,
+                scrollThresholdPadding = verticalReorderScrollThresholdPadding(listPadding),
+                onMove = preview.onMove,
+            )
+        } else {
+            null
+        }
+        val listReorderState = if (useResourceGrid) {
+            null
+        } else {
+            rememberAsteriskReorderableLazyListState(
+                lazyListState = listState,
+                itemCount = preview.items.size,
+                // Overview, three titles, and the core card precede the resource files.
+                indexOffset = 5 + builtInFiles.size,
+                scrollThresholdPadding = verticalReorderScrollThresholdPadding(listPadding),
+                onMove = preview.onMove,
+            )
+        }
+
+        @Composable
+        fun CoreFileCard(modifier: Modifier = Modifier) {
+            val kind = ResourceFileKind.SingBoxCore
+            ResourceFileCard(
+                modifier = modifier,
+                inGrid = useResourceGrid,
+                fileName = kind.displayName,
+                status = status.statusOf(kind),
+                updateState = updateQueueState.displayStateOf(
+                    ResourceFileUpdateTarget.BuiltIn(kind),
+                ),
+                actionsEnabled = !resourceActionRunning,
+                description = stringResource(R.string.settings_resource_files_root_only),
+                onReplace = {
+                    runResourceFileAction(
+                        action = {
+                            services.replaceSingBoxCore(
+                                currentState = { stateStore.state.value },
+                                onRootStopped = { updateAppState { it.copy(proxyRunning = false) } },
                             )
                         },
-                        onRestore = {
-                            runResourceFileAction(
-                                action = { resourceFileUseCase.restoreBundled(kind, appState.customResourceFiles) },
-                                successMessage = restoredMessage.formatTemplate("name" to kind.displayName),
+                        successMessage = replacedMessage.formatTemplate("name" to kind.displayName),
+                    )
+                },
+                onRestore = {
+                    runResourceFileAction(
+                        action = {
+                            services.restoreSharedSingBoxCore(
+                                state = appState,
+                                onRootStopped = { updateAppState { it.copy(proxyRunning = false) } },
                             )
+                        },
+                        successMessage = restoredMessage.formatTemplate("name" to kind.displayName),
+                    )
+                },
+            )
+        }
+
+        @Composable
+        fun BuiltInFileCard(kind: ResourceFileKind, modifier: Modifier = Modifier) {
+            if (kind == ResourceFileKind.SingBoxCore) {
+                CoreFileCard(modifier)
+                return
+            }
+            ResourceFileCard(
+                modifier = modifier,
+                inGrid = useResourceGrid,
+                fileName = kind.displayName,
+                status = status.statusOf(kind),
+                updateState = updateQueueState.displayStateOf(
+                    ResourceFileUpdateTarget.BuiltIn(kind),
+                ),
+                actionsEnabled = !resourceActionRunning,
+                onModify = if (kind.isDirectCidrResource() && status.statusOf(kind).exists) {
+                    { navigator.push(Route.ResourceCidrEdit(kind)) }
+                } else {
+                    null
+                },
+                onUpdate = { updateResourceFile(kind) },
+                onReplace = {
+                    runResourceFileAction(
+                        action = { resourceFileUseCase.replace(kind, appState.customResourceFiles) },
+                        successMessage = replacedMessage.formatTemplate("name" to kind.displayName),
+                    )
+                },
+                onRestore = {
+                    runResourceFileAction(
+                        action = { resourceFileUseCase.restoreBundled(kind, appState.customResourceFiles) },
+                        successMessage = restoredMessage.formatTemplate("name" to kind.displayName),
+                    )
+                },
+            )
+        }
+
+        @Composable
+        fun CustomFileCard(customFile: CustomResourceFileState, modifier: Modifier = Modifier) {
+            CustomResourceFileCard(
+                fileStatus = status.statusOf(customFile),
+                referenceCount = referenceCounts.getOrDefault(customFile.id, 0),
+                inGrid = useResourceGrid,
+                modifier = modifier,
+                updateState = updateQueueState.displayStateOf(
+                    ResourceFileUpdateTarget.Custom(customFile.id),
+                ),
+                actionsEnabled = !resourceActionRunning,
+                onUpdate = ::updateCustomResourceFile,
+                onReplace = { file ->
+                    runResourceFileAction(
+                        action = {
+                            resourceFileUseCase.replaceCustom(file, appState.customResourceFiles)
+                        },
+                        successMessage = replacedMessage.formatTemplate("name" to file.name),
+                    )
+                },
+                onEdit = { file ->
+                    editCustomResourceFileNameState.setTextAndPlaceCursorAtEnd(file.name)
+                    editCustomResourceFileUrlState.setTextAndPlaceCursorAtEnd(file.url)
+                    editingCustomResourceFile = file
+                },
+                onModify = { file ->
+                    navigator.push(Route.ResourceTextEdit(resourceId = file.id))
+                },
+                onPreview = { file -> previewingCustomResourceFile = file },
+                onDelete = { file ->
+                    val remaining = appState.customResourceFiles
+                        .filterNot { customFile -> customFile.id == file.id }
+                    runResourceFileAction(
+                        action = {
+                            resourceFileUseCase.deleteCustom(file, remaining)
+                        },
+                        successMessage = deletedMessage.formatTemplate("name" to file.name),
+                        onSuccess = {
+                            updateAppState { state ->
+                                state.withRemovedManagedResourceFiles(setOf(file.name))
+                                    .copy(
+                                        customResourceFiles =
+                                            state.customResourceFiles.filterNot {
+                                                customFile -> customFile.id == file.id
+                                            },
+                                    )
+                            }
                         },
                     )
-                }
-            }
-            if (appState.customResourceFiles.isNotEmpty()) {
-                sectionTitleItem(key = "resource_custom_section") {
-                    ResourceSectionTitle(stringResource(R.string.settings_resource_files_custom_section))
-                }
-            }
-            appState.customResourceFiles.forEach { customFile ->
-                item(key = "custom_resource_file_${customFile.id}") {
-                    CustomResourceFileCard(
-                        fileStatus = status.statusOf(customFile),
-                        updateState = updateQueueState.displayStateOf(
-                            ResourceFileUpdateTarget.Custom(customFile.id),
+                },
+            )
+        }
+
+        @Composable
+        fun OverviewCard() {
+            ResourceOverviewCard(
+                overview = overview,
+                sourceOptions = sourceOptions,
+                selectedSource = appState.resourceFileSource,
+                lastUpdatedAtMillis = lastUpdatedAtMillis,
+                updating = updateQueueState.isBusy,
+                actionsEnabled = !resourceActionRunning,
+                onSourceChange = { index ->
+                    if (index == ResourceFileSourceCustom) {
+                        openCustomSourceEditor()
+                    } else {
+                        updateAppState { state -> state.copy(resourceFileSource = index) }
+                    }
+                },
+                onUpdate = {
+                    resourceFileUpdateCoordinator.enqueue(
+                        ResourceFileUpdateRequest.All(
+                            source = appState.resourceFileUpdateSource(),
+                            options = appState.resourceFileUpdateOptions(),
+                            customResourceFiles = appState.customResourceFiles.toList(),
                         ),
-                        actionsEnabled = !resourceActionRunning,
-                        onUpdate = ::updateCustomResourceFile,
-                        onReplace = { file ->
-                            runResourceFileAction(
-                                action = {
-                                    resourceFileUseCase.replaceCustom(file, appState.customResourceFiles)
-                                },
-                                successMessage = replacedMessage.formatTemplate("name" to file.name),
-                            )
-                        },
-                        onEdit = { file ->
-                            editCustomResourceFileNameState.setTextAndPlaceCursorAtEnd(file.name)
-                            editCustomResourceFileUrlState.setTextAndPlaceCursorAtEnd(file.url)
-                            editingCustomResourceFile = file
-                        },
-                        onModify = { file ->
-                            navigator.push(Route.ResourceTextEdit(resourceId = file.id))
-                        },
-                        onDelete = { file ->
-                            val remaining = appState.customResourceFiles
-                                .filterNot { customFile -> customFile.id == file.id }
-                            runResourceFileAction(
-                                action = {
-                                    resourceFileUseCase.deleteCustom(file, remaining)
-                                },
-                                successMessage = deletedMessage.formatTemplate("name" to file.name),
-                                onSuccess = {
-                                    updateAppState { state ->
-                                        state.withRemovedManagedResourceFiles(setOf(file.name))
-                                            .copy(
-                                                customResourceFiles =
-                                                    state.customResourceFiles.filterNot {
-                                                        customFile -> customFile.id == file.id
-                                                    },
-                                            )
-                                    }
-                                },
-                            )
-                        },
                     )
+                },
+                onCancel = resourceFileUpdateCoordinator::cancelAll,
+                onSettings = { showResourceAutoUpdateSheet = true },
+            )
+        }
+
+        if (useResourceGrid) {
+            ResourceFileGrid(
+                contentPadding = listPadding,
+                modifier = Modifier.pageReadableWidth(),
+                state = gridState,
+            ) {
+                resourceGridHeader("resource_overview") { OverviewCard() }
+                resourceGridHeader("resource_rules_section") {
+                    ResourceSectionTitle(stringResource(R.string.settings_resource_files_files))
+                }
+                items(builtInFiles.size, key = { builtInFiles[it].fileName }) { index ->
+                    BuiltInFileCard(builtInFiles[index])
+                }
+                if (gridReorderState != null && preview.items.isNotEmpty()) {
+                    resourceGridHeader("resource_custom_section") {
+                        ResourceSectionTitle(stringResource(R.string.settings_resource_files_custom_section))
+                    }
+                    items(preview.items.size, key = { "custom_resource_file_" + preview.items[it].id }) { index ->
+                        val customFile = preview.items[index]
+                        ReorderableItem(
+                            state = gridReorderState.reorderableState,
+                            key = "custom_resource_file_" + customFile.id,
+                            modifier = Modifier.fillMaxWidth(),
+                            animateItemModifier = Modifier.animateItem(),
+                        ) { isDragging ->
+                            val lift = animateDraggedCardLift(isDragging, label = "custom-resource-card")
+                            CustomFileCard(
+                                customFile,
+                                Modifier
+                                    .longPressReorderDragHandle(
+                                        scope = this,
+                                        enabled = reorderEnabled,
+                                        state = gridReorderState,
+                                        onDragStarted = preview.onDragStarted,
+                                        onDragStopped = preview.onDragStopped,
+                                    )
+                                    .draggedCardLift(lift, cornerRadius = AsteriskShapeTokens.InnerContainerRadius),
+                            )
+                        }
+                    }
                 }
             }
+        } else {
+            SectionedLazyColumn(
+                modifier = Modifier.pageReadableWidth(),
+                contentPadding = listPadding,
+                itemSpacing = 10.dp,
+                state = listState,
+            ) {
+                item(key = "resource_overview") { OverviewCard() }
+                sectionTitleItem(key = "resource_core_section") {
+                    ResourceSectionTitle(stringResource(R.string.settings_resource_files_core_files))
+                }
+                item(key = ResourceFileKind.SingBoxCore.fileName) { CoreFileCard() }
+                sectionTitleItem(key = "resource_rules_section") {
+                    ResourceSectionTitle(stringResource(R.string.settings_resource_files_files))
+                }
+                builtInFiles.forEach { kind ->
+                    item(key = kind.fileName) { BuiltInFileCard(kind) }
+                }
+                if (customFiles.isNotEmpty()) {
+                    sectionTitleItem(key = "resource_custom_section") {
+                        ResourceSectionTitle(stringResource(R.string.settings_resource_files_custom_section))
+                    }
+                }
+                if (listReorderState != null) {
+                    preview.items.forEach { customFile ->
+                        val key = "custom_resource_file_" + customFile.id
+                        itemWithPadding(key = key) { itemPadding ->
+                            ReorderableItem(
+                                state = listReorderState.reorderableState,
+                                key = key,
+                                modifier = itemPadding.fillMaxWidth(),
+                                animateItemModifier = Modifier.animateItem(),
+                            ) { isDragging ->
+                                val lift = animateDraggedCardLift(isDragging, label = "custom-resource-card")
+                                CustomFileCard(
+                                    customFile,
+                                    Modifier.longPressReorderDragHandle(
+                                        scope = this,
+                                        enabled = reorderEnabled,
+                                        state = listReorderState,
+                                        onDragStarted = preview.onDragStarted,
+                                        onDragStopped = preview.onDragStopped,
+                                    ).draggedCardLift(lift, cornerRadius = AsteriskShapeTokens.InnerContainerRadius),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        previewingCustomResourceFile?.let { file ->
+            ResourceRuleSetPreviewDialog(file = file, onDismissRequest = { previewingCustomResourceFile = null })
         }
         ResourceAutoUpdateSheet(
             show = showResourceAutoUpdateSheet,

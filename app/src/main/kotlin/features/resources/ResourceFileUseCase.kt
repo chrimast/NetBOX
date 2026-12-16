@@ -41,6 +41,12 @@ class ResourceFileUseCase(
 
     suspend fun hasCustomSingBoxCore(): Boolean = repository.hasCustomSingBoxCore()
 
+    internal suspend fun readCidrText(kind: ResourceFileKind): String =
+        repository.readCidrText(kind)
+
+    internal suspend fun saveCidrText(kind: ResourceFileKind, original: String, content: String) =
+        repository.saveCidrText(kind, original, content)
+
     suspend fun restoreBundledDefaults(resourceFileSource: Int): ResourceFilesStatus {
         return repository.restoreBundledDefaults(resourceFileSource)
     }
@@ -111,6 +117,10 @@ class ResourceFileUseCase(
         customFile: CustomResourceFileState,
     ): ResourceTextEditorSnapshot {
         return repository.readCustomText(customFile)
+    }
+
+    internal suspend fun readCustomRuleSetPreview(customFile: CustomResourceFileState): String {
+        return repository.readCustomRuleSetPreview(customFile)
     }
 
     internal suspend fun saveCustomText(

@@ -3,6 +3,8 @@
 
 package data
 
+import features.subscription.encodeSubscriptionRequestHeaders
+import features.subscription.decodeSubscriptionRequestHeaders
 import androidx.room.Entity
 import androidx.room.ColumnInfo
 import androidx.room.Index
@@ -28,10 +30,12 @@ internal data class OutboundGroupEntity(
     val position: Int,
     val name: String,
     val url: String,
+    @ColumnInfo(defaultValue = "''") val aliasFilter: String,
     val userAgent: String,
     @ColumnInfo(defaultValue = "''") val detour: String,
+    @ColumnInfo(defaultValue = "''") val landing: String,
     val updateInterval: String,
-    val hwid: String,
+    val requestHeaders: String?,
     val updateViaProxy: Boolean,
     val ageSecretKey: String,
     val enabled: Boolean,
@@ -56,10 +60,12 @@ internal data class OutboundGroupEntity(
             id = id,
             name = name,
             url = url,
+            aliasFilter = aliasFilter,
             userAgent = userAgent,
             detour = detour,
+            landing = landing,
             updateInterval = updateInterval,
-            hwid = hwid,
+            requestHeaders = requestHeaders?.let(::decodeSubscriptionRequestHeaders),
             updateViaProxy = updateViaProxy,
             ageSecretKey = ageSecretKey,
             enabled = enabled,
@@ -91,10 +97,12 @@ internal data class OutboundGroupEntity(
                 position = position,
                 name = group.name,
                 url = group.url,
+                aliasFilter = group.aliasFilter,
                 userAgent = group.userAgent,
                 detour = group.detour,
+                landing = group.landing,
                 updateInterval = group.updateInterval,
-                hwid = group.hwid,
+                requestHeaders = group.requestHeaders?.let(::encodeSubscriptionRequestHeaders),
                 updateViaProxy = group.updateViaProxy,
                 ageSecretKey = group.ageSecretKey,
                 enabled = group.enabled,
@@ -214,12 +222,14 @@ internal data class SelectorEntity(
     val interruptExistConnections: Boolean,
     @ColumnInfo(defaultValue = "0") val fallbackEnabled: Boolean = false,
     @ColumnInfo(defaultValue = "''") val fallbackMaxDelay: String = "",
+    @ColumnInfo(defaultValue = "''") val nodeNameRegex: String = "",
+    val matchOutboundGroupIds: List<Int>? = null,
 ) {
     fun toState(): SingBoxSelectorState =
         SingBoxSelectorState(
             id = id,
             remarks = remarks,
-            outbounds = outbounds,
+            outbounds = if (nodeNameRegex.isBlank()) outbounds else emptyList(),
             default = defaultOutbound,
             type = type,
             url = url,
@@ -229,6 +239,8 @@ internal data class SelectorEntity(
             interruptExistConnections = interruptExistConnections,
             fallbackEnabled = fallbackEnabled,
             fallbackMaxDelay = fallbackMaxDelay,
+            nodeNameRegex = nodeNameRegex,
+            matchOutboundGroupIds = matchOutboundGroupIds.takeIf { nodeNameRegex.isNotBlank() },
         )
 
     companion object {
@@ -247,6 +259,8 @@ internal data class SelectorEntity(
                 interruptExistConnections = selector.interruptExistConnections,
                 fallbackEnabled = selector.fallbackEnabled,
                 fallbackMaxDelay = selector.fallbackMaxDelay,
+                nodeNameRegex = selector.nodeNameRegex,
+                matchOutboundGroupIds = selector.matchOutboundGroupIds,
             )
     }
 }

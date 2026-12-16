@@ -3,18 +3,32 @@
 
 package ui.components
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -25,29 +39,50 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SheetValue
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Velocity
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import app.R
+import ui.layout.LocalAdaptiveWindow
+import ui.layout.avoidFold
+import ui.theme.AsteriskMotion
 import ui.theme.AsteriskShapeTokens
 import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 
 @Composable
 internal fun AsteriskPageCard(
@@ -64,7 +99,7 @@ internal fun AsteriskPageCard(
         modifier = modifier,
         selected = selected,
         onClick = onClick,
-        containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
         selectedContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
         border = border,
         content = content,
@@ -78,14 +113,24 @@ internal fun AsteriskModalBottomSheet(
     onDismissRequest: () -> Unit,
     modifier: Modifier = Modifier,
     dismissEnabled: Boolean = true,
+    foldedDismissGestures: Boolean = false,
     onHidden: () -> Unit = {},
     title: String? = null,
     startAction: @Composable () -> Unit = EmptySheetAction,
     endAction: @Composable () -> Unit = EmptySheetAction,
     content: @Composable ColumnScope.() -> Unit,
 ) {
+    val window = LocalAdaptiveWindow.current
+    val folded = window.hasSeparatingFold
+    val foldedVisibility = remember(folded) { MutableTransitionState(false) }
+    foldedVisibility.targetState = folded && show
     val currentShow by rememberUpdatedState(show)
+    val currentContent by rememberUpdatedState(content)
+    val sheetContent = remember {
+        movableContentOf { Column(content = currentContent) }
+    }
     val currentDismissEnabled by rememberUpdatedState(dismissEnabled)
+    val currentOnDismiss by rememberUpdatedState(onDismissRequest)
     val currentOnHidden by rememberUpdatedState(onHidden)
     val sheetState = rememberBottomSheetState(
         initialValue = SheetValue.Hidden,
@@ -106,13 +151,17 @@ internal fun AsteriskModalBottomSheet(
         SheetContentNestedScrollConnection()
     }
 
-    LaunchedEffect(show) {
+    LaunchedEffect(show, folded) {
         if (show) {
             renderSheet = true
-            if (sheetState.isVisible) sheetState.show()
+            if (!folded && sheetState.isVisible) sheetState.show()
         } else if (renderSheet) {
-            sheetState.hide()
-            if (!sheetState.isVisible) {
+            if (folded) {
+                snapshotFlow { foldedVisibility.isIdle && !foldedVisibility.currentState }.first { it }
+            } else if (sheetState.isVisible) {
+                sheetState.hide()
+            }
+            if (folded || !sheetState.isVisible) {
                 renderSheet = false
                 currentOnHidden()
             }
@@ -120,59 +169,182 @@ internal fun AsteriskModalBottomSheet(
     }
 
     if (!renderSheet) return
-    ModalBottomSheet(
-        onDismissRequest = onDismissRequest,
-        // Keep the top inset independent of the sheet offset to avoid changing drag anchors.
-        modifier = modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top)),
-        sheetState = sheetState,
-        sheetGesturesEnabled = dismissEnabled,
-        shape = AsteriskShapeTokens.Sheet,
-        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-        dragHandle = { BottomSheetDefaults.DragHandle() },
-        contentWindowInsets = {
-            WindowInsets.safeDrawing
-                .only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
-                .union(WindowInsets.ime)
-        },
-    ) {
-        Column(
-            modifier = Modifier
-                .nestedScroll(contentScrollConnection)
-                .pointerInput(contentScrollConnection) {
-                    awaitEachGesture {
-                        awaitFirstDown(requireUnconsumed = false)
-                        contentScrollConnection.startGesture()
-                        do {
-                            val event = awaitPointerEvent()
-                        } while (event.changes.any { change -> change.pressed })
-                    }
-                },
+    val motionScheme = AsteriskMotion.sheetMotionScheme()
+    if (folded) {
+        if (!show && foldedVisibility.isIdle && !foldedVisibility.currentState) return
+        val canDismiss = show && dismissEnabled
+        val closeLabel = stringResource(R.string.common_close)
+        var dragOffset by remember { mutableFloatStateOf(0f) }
+        var dragging by remember { mutableStateOf(false) }
+        val sheetOffset by animateFloatAsState(
+            targetValue = dragOffset,
+            animationSpec = if (dragging) snap() else motionScheme.fastSpatialSpec(),
+            label = "foldedSheetDrag",
+        )
+        val dismissDistance = with(LocalDensity.current) { 56.dp.toPx() }
+        val scope = rememberCoroutineScope()
+        Dialog(
+            onDismissRequest = onDismissRequest,
+            properties = DialogProperties(
+                usePlatformDefaultWidth = false,
+                decorFitsSystemWindows = false,
+                dismissOnBackPress = canDismiss,
+                dismissOnClickOutside = false,
+            ),
         ) {
-            if (title != null || startAction !== EmptySheetAction || endAction !== EmptySheetAction) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+            Box(Modifier.fillMaxSize()) {
+                if (canDismiss && foldedDismissGestures) {
+                    Box(
+                        Modifier.matchParentSize()
+                            .semantics { contentDescription = closeLabel }
+                            .clickable(interactionSource = null, indication = null, onClick = onDismissRequest),
+                    )
+                }
+                Box(
+                    modifier = Modifier.matchParentSize().avoidFold(window).safeDrawingPadding().clipToBounds(),
+                    contentAlignment = Alignment.BottomCenter,
                 ) {
-                    Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                        startAction()
-                    }
-                    Box(modifier = Modifier.weight(1.4f), contentAlignment = Alignment.Center) {
-                        title?.let { sheetTitle ->
-                            Text(
-                                text = sheetTitle,
-                                style = MaterialTheme.typography.titleLarge,
-                                textAlign = TextAlign.Center,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                    AnimatedVisibility(
+                        visibleState = foldedVisibility,
+                        enter = slideInVertically(motionScheme.defaultSpatialSpec()) { height -> height } +
+                            fadeIn(motionScheme.defaultEffectsSpec()),
+                        exit = slideOutVertically(motionScheme.fastEffectsSpec()) { height -> height } +
+                            fadeOut(motionScheme.fastEffectsSpec()),
+                        label = "foldedBottomSheet",
+                    ) {
+                        Surface(
+                            modifier = modifier.widthIn(max = 640.dp).fillMaxWidth()
+                                .offset { IntOffset(0, sheetOffset.roundToInt()) },
+                            shape = AsteriskShapeTokens.Sheet,
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        ) {
+                            Column {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth().then(
+                                        if (canDismiss && foldedDismissGestures) {
+                                            Modifier.pointerInput(dismissDistance) {
+                                                detectVerticalDragGestures(
+                                                    onDragStart = { dragging = true },
+                                                    onDragCancel = {
+                                                        dragging = false
+                                                        dragOffset = 0f
+                                                    },
+                                                    onDragEnd = {
+                                                        dragging = false
+                                                        if (dragOffset >= dismissDistance &&
+                                                            currentShow && currentDismissEnabled
+                                                        ) {
+                                                            currentOnDismiss()
+                                                            scope.launch {
+                                                                withFrameNanos { }
+                                                                if (currentShow) dragOffset = 0f
+                                                            }
+                                                        } else {
+                                                            dragOffset = 0f
+                                                        }
+                                                    },
+                                                    onVerticalDrag = { _, delta ->
+                                                        dragOffset = (dragOffset + delta).coerceAtLeast(0f)
+                                                    },
+                                                )
+                                            }
+                                        } else Modifier,
+                                    ),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                ) {
+                                    if (dismissEnabled && foldedDismissGestures) BottomSheetDefaults.DragHandle()
+                                    AsteriskSheetHeader(title, startAction, endAction, compact = true)
+                                }
+                                Box(Modifier.weight(1f, fill = false)) { sheetContent() }
+                            }
                         }
-                    }
-                    Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
-                        endAction()
                     }
                 }
             }
-            content()
+        }
+        return
+    }
+    val contentMotionScheme = MaterialTheme.motionScheme
+    MaterialTheme(motionScheme = motionScheme) {
+        ModalBottomSheet(
+            onDismissRequest = onDismissRequest,
+            // Keep the top inset independent of the sheet offset to avoid changing drag anchors.
+            modifier = modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top)),
+            sheetState = sheetState,
+            sheetGesturesEnabled = dismissEnabled,
+            shape = AsteriskShapeTokens.Sheet,
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            dragHandle = { BottomSheetDefaults.DragHandle() },
+            contentWindowInsets = {
+                WindowInsets.safeDrawing
+                    .only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
+                    .union(WindowInsets.ime)
+            },
+        ) {
+            MaterialTheme(motionScheme = contentMotionScheme) {
+                Column(
+                    modifier = Modifier
+                        .nestedScroll(contentScrollConnection)
+                        .pointerInput(contentScrollConnection) {
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false)
+                                contentScrollConnection.startGesture()
+                                do {
+                                    val event = awaitPointerEvent()
+                                } while (event.changes.any { change -> change.pressed })
+                            }
+                        },
+                ) {
+                    AsteriskSheetHeader(title, startAction, endAction)
+                    sheetContent()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun AsteriskSheetHeader(
+    title: String?,
+    startAction: @Composable () -> Unit,
+    endAction: @Composable () -> Unit,
+    compact: Boolean = false,
+) {
+    val hasActions = startAction !== EmptySheetAction || endAction !== EmptySheetAction
+    if (title == null && !hasActions) return
+    Row(
+        modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (hasActions) {
+            Box(
+                modifier = if (compact) Modifier else Modifier.weight(1f),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                startAction()
+            }
+        }
+        Box(
+            modifier = Modifier.weight(1.4f).padding(horizontal = if (compact) 4.dp else 0.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            title?.let {
+                Text(
+                    text = it,
+                    style = MaterialTheme.typography.titleLarge,
+                    textAlign = TextAlign.Center,
+                    maxLines = if (compact) 2 else 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        if (hasActions) {
+            Box(
+                modifier = if (compact) Modifier else Modifier.weight(1f),
+                contentAlignment = Alignment.CenterEnd,
+            ) {
+                endAction()
+            }
         }
     }
 }

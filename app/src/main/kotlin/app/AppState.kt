@@ -3,9 +3,10 @@
 
 package app
 
-import app.modes.MainSwitchLocationNavigationBar
 import app.modes.ColorModeSystem
 import app.modes.LanguageModeSystem
+import app.modes.MainSwitchLocationNavigationBar
+import app.modes.NavigationBarStyleClassic
 import app.modes.NetworkActivityStyleDotted
 import app.modes.OutboundListLayoutAuto
 import app.modes.OutboundListSortDefault
@@ -34,6 +35,11 @@ import engine.singbox.DefaultSingBoxSnifferTimeout
 import engine.root.RootModeEngine
 import engine.vpn.VpnDefaults
 import features.resources.ResourceFileSourceDefault
+import features.settings.DefaultConnectionTestConcurrent
+import features.settings.DefaultConnectionTestIgnoreHandshakeTime
+import features.settings.DefaultConnectionTestTimeoutMillis
+import features.settings.DefaultConnectionTestUnifiedDelay
+import features.settings.DefaultConnectionTestUrl
 import features.settings.servicecontrol.ServiceControlSettings
 import features.dns.withIpv4FakeIpSettings
 
@@ -43,10 +49,11 @@ data class AppState(
     val seedIndex: Int = 0,
     val networkActivityStyle: Int = NetworkActivityStyleDotted,
     val hideRecentTasks: Boolean = false,
-    val allowScreenshots: Boolean = false,
+    val allowScreenshots: Boolean = true,
     val hideLauncherIcon: Boolean = false,
-    val mainSwitchLocation: Int = MainSwitchLocationNavigationBar,
     val autoHideNavigationBar: Boolean = false,
+    val navigationBarStyle: Int = NavigationBarStyleClassic,
+    val mainSwitchLocation: Int = MainSwitchLocationNavigationBar,
 
     val outboundGroups: List<OutboundGroupState> = emptyList(),
     val nextOutboundGroupId: Int = 1,
@@ -65,7 +72,7 @@ data class AppState(
     val routeDefaultNetworkTypes: List<String> = emptyList(),
     val routeDefaultFallbackNetworkTypes: List<String> = emptyList(),
     val routeDefaultFallbackDelay: String = "",
-    val routeFindProcess: Boolean = false,
+    val routeFindProcess: Boolean = true,
     val routeFinal: String = "",
     val routeRules: List<SingBoxRouteRuleState> = DefaultSingBoxRouteRules,
     val nextRouteRuleId: Int =
@@ -196,7 +203,7 @@ val AppState.effectiveLocalDnsEnabled: Boolean
 /**
  * Whether [previous] and this state disagree on any field that feeds the compiled
  * outbound section of the sing-box configuration: the outbound list itself, and each
- * group's identity, name, enablement and detour.
+ * group's identity, name, enablement, detour and landing.
  *
  * Subscription bookkeeping (URL, HWID, user agent, update interval, last-update
  * counters) is deliberately excluded: editing it never changes the running core.
@@ -208,7 +215,8 @@ internal fun AppState.outboundConfigChangedFrom(previous: AppState): Boolean {
         current.id != prior.id ||
             current.name != prior.name ||
             current.enabled != prior.enabled ||
-            current.detour != prior.detour
+            current.detour != prior.detour ||
+            current.landing != prior.landing
     }
 }
 

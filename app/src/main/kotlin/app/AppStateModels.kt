@@ -3,6 +3,7 @@
 
 package app
 
+import engine.network.NetworkDefaults
 import androidx.compose.runtime.Stable
 import features.resources.ResourceFileDirectCidrIpv4Name
 import features.resources.ResourceFileDirectCidrIpv4Url
@@ -74,8 +75,10 @@ data class OutboundGroupState(
     val url: String = "",
     val userAgent: String = DefaultOutboundSubscriptionUserAgent,
     val detour: String = "",
+    val landing: String = "",
+    val aliasFilter: String = "",
     val updateInterval: String = "",
-    val hwid: String = "",
+    val requestHeaders: Map<String, String>? = null,
     val updateViaProxy: Boolean = false,
     val ageSecretKey: String = "",
     val enabled: Boolean = true,
@@ -126,43 +129,10 @@ data class SingBoxEndpointState(
 
 const val SingBoxSelectorTypeSelector = "selector"
 const val SingBoxSelectorTypeUrlTest = "urltest"
-const val DefaultSingBoxUrlTestUrl = "https://www.gstatic.com/generate_204"
+const val DefaultSingBoxUrlTestUrl = NetworkDefaults.CONNECTIVITY_CHECK_URL
 const val DefaultSingBoxUrlTestInterval = "3m"
 const val DefaultSingBoxUrlTestTolerance = 50
 const val DefaultSingBoxUrlTestIdleTimeout = "30m"
-
-// Global connection-test preferences used by the delay test, and as the
-// url_test fallback when a group has no URL of its own. Mirrors the husi
-// `connectionTest*` settings.
-const val DefaultConnectionTestUrl = "http://cp.cloudflare.com/"
-const val DefaultConnectionTestConcurrent = 5
-const val DefaultConnectionTestTimeoutMillis = 5000
-const val DefaultConnectionTestUnifiedDelay = true
-const val DefaultConnectionTestIgnoreHandshakeTime = false
-
-data class ConnectionTestIntBounds(val min: Int, val max: Int)
-val ConnectionTestConcurrentBounds = ConnectionTestIntBounds(min = 1, max = 32)
-val ConnectionTestTimeoutBounds = ConnectionTestIntBounds(min = 1000, max = 8000)
-const val ConnectionTestTimeoutStepMillis = 500
-
-fun isValidConnectionTestUrl(url: String): Boolean {
-    val uri = runCatching { java.net.URI(url.trim()) }.getOrNull() ?: return false
-    return uri.scheme?.lowercase() in setOf("http", "https") && !uri.host.isNullOrBlank()
-}
-
-fun AppState.withNormalizedConnectionTestSettings(): AppState = copy(
-    connectionTestUrl = connectionTestUrl.trim()
-        .takeIf(::isValidConnectionTestUrl)
-        ?: DefaultConnectionTestUrl,
-    connectionTestConcurrent = connectionTestConcurrent.coerceIn(
-        ConnectionTestConcurrentBounds.min,
-        ConnectionTestConcurrentBounds.max,
-    ),
-    connectionTestTimeoutMillis = connectionTestTimeoutMillis.coerceIn(
-        ConnectionTestTimeoutBounds.min,
-        ConnectionTestTimeoutBounds.max,
-    ),
-)
 
 val SupportedSingBoxSelectorTypes = listOf(
     SingBoxSelectorTypeSelector,
@@ -183,6 +153,9 @@ data class SingBoxSelectorState(
     val interruptExistConnections: Boolean = true,
     val fallbackEnabled: Boolean = false,
     val fallbackMaxDelay: String = "",
+    val nodeNameRegex: String = "",
+    // Null matches all enabled outbound groups. An empty list matches none.
+    val matchOutboundGroupIds: List<Int>? = null,
 ) {
     val tag: String
         get() = managedSelectorTag(id, remarks)
@@ -525,12 +498,18 @@ fun AppState.withSelectorSelection(
     outboundTag: String,
 ): AppState {
     val normalizedSelectorTag = selectorTag.trim()
-    val normalizedOutboundTag = outboundTag.trim()
+    val normalizedOutboundTag = outboundSelectionTag(outboundTag.trim())
     if (normalizedSelectorTag.isEmpty() || normalizedOutboundTag.isEmpty()) return this
     if (selectorSelections[normalizedSelectorTag] == normalizedOutboundTag) return this
     return copy(
         selectorSelections = selectorSelections + (normalizedSelectorTag to normalizedOutboundTag),
     )
+}
+
+internal fun AppState.outboundSelectionTag(tag: String): String {
+    val identity = managedTagIdentityOrNull(tag)
+    if (identity?.kind != ManagedTagKind.OUTBOUND_GROUP_LANDING) return tag
+    return identity.key.ifEmpty { outbounds.firstOrNull { it.id == identity.id }?.tag ?: tag }
 }
 
 fun AppState.withRemovedManagedOutboundTags(
@@ -557,7 +536,11 @@ fun AppState.withRemovedManagedOutboundTags(
                 default = if (selector.type == SingBoxSelectorTypeUrlTest) {
                     ""
                 } else {
-                    selector.default.takeIf(members::contains)
+                    selector.default.takeIf { tag ->
+                        tag in members || (
+                            selector.nodeNameRegex.isNotBlank() && tag !in unavailableWithDependencies
+                            )
+                    }
                         ?: members.firstOrNull().orEmpty()
                 },
             )
@@ -567,7 +550,7 @@ fun AppState.withRemovedManagedOutboundTags(
         )
         updatedOutbounds = prunedRaw.outbounds
         val newlyUnavailableTags = updatedSelectors
-            .filter { selector -> selector.outbounds.isEmpty() }
+            .filter { selector -> selector.outbounds.isEmpty() && selector.nodeNameRegex.isBlank() }
             .mapTo(mutableSetOf(), SingBoxSelectorState::tag)
             .apply { addAll(prunedRaw.newlyUnavailableTags) }
             .minus(unavailableWithDependencies)

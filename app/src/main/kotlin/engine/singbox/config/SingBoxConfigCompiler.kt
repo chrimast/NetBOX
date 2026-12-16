@@ -5,10 +5,10 @@ package engine.singbox.config
 
 import app.sanitizedRouteNetworkTypes
 import android.content.Context
+import android.os.Process
 import app.AppState
 import app.DefaultSingBoxUrlTestUrl
 import app.effectiveFakeIpEnabled
-import app.isValidConnectionTestUrl
 import app.ManagedApiServiceTag
 import app.ManagedDirectOutboundTag
 import app.ManagedGlobalSelectorTag
@@ -23,6 +23,7 @@ import app.SingBoxRouteRuleState
 import app.SingBoxRouteRuleTypeLogical
 import app.SingBoxSelectorTypeSelector
 import app.SingBoxSelectorTypeUrlTest
+import features.settings.isValidConnectionTestUrl
 import features.selector.expandSelectorMemberReferences
 import app.isManagedSingBoxTag
 import app.managedOutboundGroupSelectorTag
@@ -37,10 +38,12 @@ import app.modes.isRootRunMode
 import app.rootIpv6DataPathEnabled
 import app.withCanonicalManagedTagReferences
 import app.withPrunedDnsServerReferences
+import app.withResolvedSelectorRegexMembers
 import app.withUnavailableManagedRuleSetsDisabled
 import engine.network.toPortOrNull
 import engine.proxy.LocalProxyLoopbackAddress
 import engine.proxy.toLocalProxyOptions
+import engine.proxy.usesFlowMetadata
 import engine.root.RootModeEngine
 import engine.singbox.isNonNegativeSingBoxDuration
 import engine.singbox.plugin.PluginOutboundPlan
@@ -52,15 +55,14 @@ import engine.singbox.EbpfLocalDataPlanes
 import engine.singbox.EbpfSharedDataPlanes
 import engine.singbox.singBoxControlConfig
 import engine.vpn.toTunOptions
-import features.resources.runtime.singBoxHostsFiles
-import features.resources.runtime.skipsBundledCoreConfigCheck
 import features.resources.SingBoxRuleSetFileFormat
 import features.resources.isValidHttpResourceUrl
 import features.resources.resourceAutoUpdateIntervalMillis
+import features.resources.runtime.singBoxHostsFiles
 import features.resources.runtime.singBoxRuleSetFiles
+import features.resources.runtime.skipsBundledCoreConfigCheck
 import features.resources.singBoxRuleSetFormatOrNull
 import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
@@ -70,6 +72,7 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import java.io.File
+import utils.stringOrEmpty
 
 internal const val APP_GLOBAL_SELECTOR = ManagedGlobalSelectorTag
 internal const val APP_LOCAL_INBOUND = ManagedLocalInboundTag
@@ -83,49 +86,48 @@ internal data class SingBoxManagedRuleSet(
     val format: SingBoxRuleSetFileFormat,
     val remote: Remote?,
 ) {
-    data class Remote(val url: String, val updateInterval: String, val detour: String?)
+    data class Remote(
+        val url: String,
+        val updateInterval: String,
+        val detour: String?,
+    )
 }
 
 internal fun compileManagedRuleSets(
-    appState: AppState,
-    resourceFiles: List<File>,
+    canonicalState: AppState,
+    filesByName: Map<String, File>,
     customResourceFileOverrides: Map<Int, File>,
     exposePorts: Boolean,
 ): List<SingBoxManagedRuleSet> {
-    val filesByName = resourceFiles.associateBy { file -> file.name.lowercase() }
-    val resourcesByName = appState.customResourceFiles.associateBy { file -> file.name.lowercase() }
-    val overriddenFilesByName = appState.customResourceFiles.mapNotNull { resource ->
-        customResourceFileOverrides[resource.id]
-            ?.takeIf { file -> file.isFile && file.length() > 0L }
-            ?.let { file -> resource.name.lowercase() to file }
-    }.toMap()
-    val updateInterval = resourceAutoUpdateIntervalMillis(
-        enabled = appState.enableResourceCoreAutoUpdate,
-        hours = appState.resourceAutoUpdateInterval,
-    )?.let { millis -> "${millis / 1_000L}s" }
-    val detour = APP_GLOBAL_SELECTOR.takeIf { exposePorts }
-    return appState.managedRuleSetChoices(filesByName.keys + overriddenFilesByName.keys)
+    val choicesByFileName = canonicalState
+        .managedRuleSetChoices(filesByName.keys)
         .associateBy { choice -> choice.fileName }
-        .values.mapNotNull { choice ->
-            val fileName = choice.fileName.lowercase()
-            val resource = resourcesByName.getValue(fileName)
-            val file = overriddenFilesByName[fileName] ?: filesByName[fileName] ?: return@mapNotNull null
-            val format = choice.fileName.singBoxRuleSetFormatOrNull() ?: return@mapNotNull null
-            // Candidate validation must read the staged file without the core's remote cache.
-            val url = resource.url.trim().takeIf {
-                resource.id !in customResourceFileOverrides && it.isValidHttpResourceUrl()
-            }
-            SingBoxManagedRuleSet(
-                tag = choice.tag,
-                path = file.absolutePath,
-                format = format,
-                remote = if (url != null && updateInterval != null) {
-                    SingBoxManagedRuleSet.Remote(url, updateInterval, detour)
-                } else {
-                    null
-                },
-            )
-        }.distinctBy(SingBoxManagedRuleSet::tag)
+    val customFilesByFileName = canonicalState.customResourceFiles
+        .associateBy { file -> file.name.lowercase() }
+    val coreUpdateInterval = resourceAutoUpdateIntervalMillis(
+        enabled = canonicalState.enableResourceCoreAutoUpdate,
+        hours = canonicalState.resourceAutoUpdateInterval,
+    )?.let { millis -> "${millis / 1_000L}s" }
+    val remoteDetour = APP_GLOBAL_SELECTOR.takeIf { exposePorts }
+    return choicesByFileName.values.mapNotNull { choice ->
+        val fileName = choice.fileName.lowercase()
+        val file = filesByName[fileName] ?: return@mapNotNull null
+        val format = choice.fileName.singBoxRuleSetFormatOrNull() ?: return@mapNotNull null
+        val remoteUrl = customFilesByFileName[fileName]
+            ?.takeUnless { customFile -> customFile.id in customResourceFileOverrides }
+            ?.url?.trim()
+            ?.takeIf(String::isValidHttpResourceUrl)
+        SingBoxManagedRuleSet(
+            tag = choice.tag,
+            path = file.absolutePath,
+            format = format,
+            remote = if (remoteUrl != null && coreUpdateInterval != null) {
+                SingBoxManagedRuleSet.Remote(remoteUrl, coreUpdateInterval, remoteDetour)
+            } else {
+                null
+            },
+        )
+    }.distinctBy(SingBoxManagedRuleSet::tag)
 }
 
 internal object SingBoxConfigCompiler {
@@ -154,12 +156,25 @@ internal object SingBoxConfigCompiler {
         runMode: Int = appState.runMode,
         exposePorts: Boolean = true,
         customResourceFileOverrides: Map<Int, File> = emptyMap(),
-    ): CompiledSingBoxConfig = finalizeConfig(
-        generate(context, appState, runMode, exposePorts, customResourceFileOverrides),
-        appState,
-        checkWithBundledCore = !context.skipsBundledCoreConfigCheck(runMode),
-        pluginTarget = context.pluginTarget(runMode),
-    )
+    ): CompiledSingBoxConfig {
+        val generated = generate(context, appState, runMode, exposePorts, customResourceFileOverrides)
+        val overridden = applySingBoxConfigOverride(
+            generated, appState.enableConfigOverrideScript, appState.configOverrideScript,
+        )
+        val root = if (runMode == RunModeTun || runMode == RunModeEbpf) {
+            overridden.withRootInboundSelfBypass(Process.myUid())
+        } else {
+            overridden
+        }
+        // Plugin outbounds are compiled after the script so it can add them like any other outbound.
+        val pluginTarget = context.pluginTarget(runMode)
+        val compiled = compilePluginOutbounds(root, appState.pluginProtocols, pluginTarget)
+        val includeFlowMetadata = exposePorts && appState.usesFlowMetadata(runMode)
+        val runtime = if (includeFlowMetadata) compiled.root.withFlowMetadata(context) else compiled.root
+        val encoded = if (includeFlowMetadata) runtime.toString() else encodeSingBoxJson(runtime)
+        if (!context.skipsBundledCoreConfigCheck(runMode)) SingBoxConfigChecker.check(runtime, encoded)
+        return CompiledSingBoxConfig(encoded, compiled.plans, pluginTarget)
+    }
 
     internal fun generate(
         context: Context,
@@ -169,16 +184,23 @@ internal object SingBoxConfigCompiler {
         customResourceFileOverrides: Map<Int, File> = emptyMap(),
     ): JsonObject {
         val canonicalState = appState.withCanonicalManagedTagReferences()
-        val managedRuleSets = compileManagedRuleSets(
-            canonicalState,
-            context.singBoxRuleSetFiles(canonicalState.customResourceFiles),
-            customResourceFileOverrides,
-            exposePorts,
-        )
+        val filesByName = context.singBoxRuleSetFiles(canonicalState.customResourceFiles)
+            .associateByTo(linkedMapOf()) { file -> file.name.lowercase() }
+        canonicalState.customResourceFiles.forEach { customFile ->
+            customResourceFileOverrides[customFile.id]
+                ?.takeIf { file -> file.isFile && file.length() > 0L }
+                ?.let { file -> filesByName[customFile.name.lowercase()] = file }
+        }
         val hostsResourcePaths = context.singBoxHostsFiles(
             canonicalState.customResourceFiles,
             customResourceFileOverrides,
         ).mapValues { (_, file) -> file.absolutePath }
+        val managedRuleSets = compileManagedRuleSets(
+            canonicalState,
+            filesByName,
+            customResourceFileOverrides,
+            exposePorts,
+        )
         val runtimeState = canonicalState
             .withUnavailableManagedRuleSetsDisabled(
                 managedRuleSets.mapTo(mutableSetOf(), SingBoxManagedRuleSet::tag),
@@ -198,23 +220,6 @@ internal object SingBoxConfigCompiler {
         )
     }
 
-    // Plugin outbounds are compiled after the override script, so a script sees
-    // and may add them like any other outbound.
-    private fun finalizeConfig(
-        root: JsonObject,
-        appState: AppState,
-        checkWithBundledCore: Boolean,
-        pluginTarget: PluginTarget,
-    ): CompiledSingBoxConfig {
-        val overridden = applySingBoxConfigOverride(
-            root, appState.enableConfigOverrideScript, appState.configOverrideScript,
-        )
-        val compiled = compilePluginOutbounds(overridden, appState.pluginProtocols, pluginTarget)
-        val encoded = encodeSingBoxJson(compiled.root)
-        if (checkWithBundledCore) SingBoxConfigChecker.check(encoded)
-        return CompiledSingBoxConfig(encoded, compiled.plans, pluginTarget)
-    }
-
     internal fun compileGeneratedRoot(
         appState: AppState,
         runMode: Int = appState.runMode,
@@ -224,7 +229,7 @@ internal object SingBoxConfigCompiler {
         hostsResourcePaths: Map<Int, String> = emptyMap(),
     ): JsonObject = generateRoot(
         sourceRoot = JsonObject(emptyMap()),
-        appState = appState.withCanonicalManagedTagReferences(),
+        appState = appState.withCanonicalManagedTagReferences().withResolvedSelectorRegexMembers(),
         runMode = runMode,
         exposePorts = exposePorts,
         managedRuleSets = managedRuleSets,
@@ -235,11 +240,11 @@ internal object SingBoxConfigCompiler {
     private fun generateRoot(
         sourceRoot: JsonObject,
         appState: AppState,
-        runMode: Int = appState.runMode,
-        exposePorts: Boolean = true,
-        managedRuleSets: List<SingBoxManagedRuleSet> = emptyList(),
-        rootUidPolicy: RootInboundUidPolicy = RootInboundUidPolicy(),
-        hostsResourcePaths: Map<Int, String> = emptyMap(),
+        runMode: Int,
+        exposePorts: Boolean,
+        managedRuleSets: List<SingBoxManagedRuleSet>,
+        rootUidPolicy: RootInboundUidPolicy,
+        hostsResourcePaths: Map<Int, String>,
     ): JsonObject {
         val managedSourceRoot = sourceRoot.withManagedRuleSets(managedRuleSets)
         val availableRuleSetTags = managedRuleSets.mapTo(linkedSetOf(), SingBoxManagedRuleSet::tag)
@@ -294,7 +299,7 @@ internal object SingBoxConfigCompiler {
     }
 }
 
-internal fun JsonObject.withManagedRuleSets(managedRuleSets: List<SingBoxManagedRuleSet>): JsonObject {
+private fun JsonObject.withManagedRuleSets(managedRuleSets: List<SingBoxManagedRuleSet>): JsonObject {
     val sourceRoute = this["route"] as? JsonObject
     val sourceRuleSets = sourceRoute?.get("rule_set") as? JsonArray
     if (sourceRuleSets == null && managedRuleSets.isEmpty()) return this
@@ -304,7 +309,7 @@ internal fun JsonObject.withManagedRuleSets(managedRuleSets: List<SingBoxManaged
             tag?.let(::isManagedSingBoxTag) == true
         }
         .orEmpty()
-    val compiledRuleSets: List<JsonElement> = retainedRuleSets + managedRuleSets.map { ruleSet ->
+    val compiledRuleSets = retainedRuleSets + managedRuleSets.map { ruleSet ->
         buildJsonObject {
             val remote = ruleSet.remote
             put("type", if (remote == null) "local" else "remote")
@@ -545,8 +550,8 @@ internal fun compileOutbounds(root: JsonObject, appState: AppState): JsonArray {
                     outbound.groupId to JsonObject(
                         buildMap {
                             putAll(parsed)
-                            val packetEncoding = (parsed["packet_encoding"] as? JsonPrimitive)?.contentOrNull
-                            if (packetEncoding?.trim().equals("none", ignoreCase = true)) {
+                            // Older imports may contain "none". Keep explicit "" for native VLESS.
+                            if (parsed.stringOrEmpty("packet_encoding").trim().equals("none", ignoreCase = true)) {
                                 remove("packet_encoding")
                             }
                             put("type", JsonPrimitive(outbound.type))
@@ -561,8 +566,8 @@ internal fun compileOutbounds(root: JsonObject, appState: AppState): JsonArray {
             (outbound["tag"] as? JsonPrimitive)?.contentOrNull
         }
         .toList()
-    val managedTags = managedOutbounds.mapNotNullTo(mutableSetOf()) { (_, outbound) ->
-        (outbound["tag"] as? JsonPrimitive)?.contentOrNull
+    val managedOutboundsByTag = managedOutbounds.associate { (_, outbound) ->
+        outbound.stringOrEmpty("tag") to outbound
     }
     val claimedCustomSelectorTags = appState.selectors
         .mapTo(mutableSetOf()) { selector -> selector.tag }
@@ -570,7 +575,7 @@ internal fun compileOutbounds(root: JsonObject, appState: AppState): JsonArray {
         .orEmptyObjects()
         .filterNot { outbound ->
             outbound.hasAppTag() ||
-                (outbound["tag"] as? JsonPrimitive)?.contentOrNull in managedTags ||
+                (outbound["tag"] as? JsonPrimitive)?.contentOrNull in managedOutboundsByTag ||
                 (outbound["tag"] as? JsonPrimitive)?.contentOrNull in claimedCustomSelectorTags
         }
         .toMutableList()
@@ -604,6 +609,9 @@ internal fun compileOutbounds(root: JsonObject, appState: AppState): JsonArray {
         put("tag", APP_DIRECT_OUTBOUND)
     }
     val managedGroupTags = mutableListOf<String>()
+    val landingTags = mutableMapOf<String, String>()
+    val managedOutboundIds = appState.outbounds.associate { outbound -> outbound.tag to outbound.id }
+    val landingTargets by lazy { appState.groupLandingTargets(managedOutboundsByTag) }
     enabledGroups.forEach { group ->
         val members = managedOutbounds
             .filter { (groupId, _) -> groupId == group.id }
@@ -613,13 +621,25 @@ internal fun compileOutbounds(root: JsonObject, appState: AppState): JsonArray {
             }
         if (members.isNotEmpty()) {
             val groupTag = managedOutboundGroupSelectorTag(group.id, group.name)
+            val landingTag = group.landing.trim()
+            val effectiveMembers = if (landingTag.isEmpty()) members else {
+                val landing = requireNotNull(landingTargets[landingTag]) {
+                    "Landing proxy for outbound group '${group.name}' is unavailable or unsupported"
+                }
+                members.map { member ->
+                    appState.appendGroupLanding(landing, member, managedOutboundIds.getValue(member), retained).also { tag ->
+                        if (tag != member) landingTags[member] = tag
+                    }
+                }
+            }
             retained += buildSelectorOutbound(
                 tag = groupTag,
-                members = members,
+                members = effectiveMembers,
                 default = appState.selectorDefault(
                     selectorTag = groupTag,
-                    members = members,
-                    fallback = members.first(),
+                    members = effectiveMembers,
+                    fallback = effectiveMembers.first(),
+                    landingTags = landingTags,
                 ),
                 interruptExistConnections = true,
             )
@@ -638,7 +658,8 @@ internal fun compileOutbounds(root: JsonObject, appState: AppState): JsonArray {
             candidateUrlTestTags +
             APP_DIRECT_OUTBOUND +
             APP_GLOBAL_SELECTOR +
-            ordinaryCandidateTags
+            ordinaryCandidateTags +
+            landingTags.values
         ).distinct()
     val emittableManagedSelectorTags = mutableSetOf<String>()
     while (
@@ -650,6 +671,7 @@ internal fun compileOutbounds(root: JsonObject, appState: AppState): JsonArray {
                 val canEmit = appState.expandSelectorMemberReferences(
                     references = selector.outbounds,
                     availableMemberTags = availableMembers,
+                    landingTags = landingTags,
                 ).any { member -> member != selector.tag }
                 if (canEmit) emittableManagedSelectorTags += selector.tag
                 canEmit
@@ -682,7 +704,8 @@ internal fun compileOutbounds(root: JsonObject, appState: AppState): JsonArray {
             candidateUrlTestTags +
             APP_DIRECT_OUTBOUND +
             APP_GLOBAL_SELECTOR +
-            ordinaryCandidateTags
+            ordinaryCandidateTags +
+            landingTags.values
         ).distinct()
     managedSelectors
         .asSequence()
@@ -691,6 +714,7 @@ internal fun compileOutbounds(root: JsonObject, appState: AppState): JsonArray {
             val members = appState.expandSelectorMemberReferences(
                 references = selector.outbounds,
                 availableMemberTags = availableCustomMembers,
+                landingTags = landingTags,
             ).filter { member -> member != selector.tag }
             if (members.isNotEmpty()) {
                 when (selector.type) {
@@ -701,8 +725,9 @@ internal fun compileOutbounds(root: JsonObject, appState: AppState): JsonArray {
                             default = appState.selectorDefault(
                                 selectorTag = selector.tag,
                                 members = members,
-                                fallback = selector.default.trim().takeIf(members::contains)
-                                    ?: members.first(),
+                                fallback = selector.default.trim()
+                                    .availableSelectorMember(members, landingTags) ?: members.first(),
+                                landingTags = landingTags,
                             ),
                             interruptExistConnections = selector.interruptExistConnections,
                         )
@@ -752,11 +777,15 @@ private fun AppState.selectorDefault(
     selectorTag: String,
     members: List<String>,
     fallback: String,
+    landingTags: Map<String, String> = emptyMap(),
 ): String = selectorSelections[selectorTag]
-    ?.takeIf(members::contains)
+    ?.availableSelectorMember(members, landingTags)
     ?: fallback
 
-private fun buildSelectorOutbound(
+private fun String.availableSelectorMember(members: List<String>, landingTags: Map<String, String>): String? =
+    takeIf(members::contains) ?: landingTags[this]?.takeIf(members::contains)
+
+internal fun buildSelectorOutbound(
     tag: String,
     members: List<String>,
     default: String,
@@ -771,7 +800,7 @@ private fun buildSelectorOutbound(
     put("interrupt_exist_connections", interruptExistConnections)
 }
 
-private fun buildUrlTestOutbound(
+internal fun buildUrlTestOutbound(
     selector: app.SingBoxSelectorState,
     members: List<String>,
     appState: AppState,
@@ -1110,8 +1139,10 @@ private fun JsonObject.hasAppTag(): Boolean =
 private fun compileExperimental(appState: AppState, runMode: Int, hasRemoteRuleSets: Boolean): JsonObject? {
     // The FakeIP store only matters while the managed FakeIP server is compiled.
     val storeFakeIp = appState.storeFakeIp && appState.effectiveFakeIpEnabled
-    // Cache the last ROOT mode and keep remote content separate from app-managed seed files.
-    if (!runMode.isRootRunMode() && !storeFakeIp && !appState.storeDns && !hasRemoteRuleSets) return null
+    // The cache retains the ROOT mode and downloaded remote rule sets across restarts; local-only
+    // rule sets never need it (NetBOX keeps remote content separate from app-managed seed files).
+    val useCacheFile = runMode.isRootRunMode() || storeFakeIp || appState.storeDns || hasRemoteRuleSets
+    if (!useCacheFile) return null
     return buildJsonObject {
         putJsonObject("cache_file") {
             put("enabled", true)

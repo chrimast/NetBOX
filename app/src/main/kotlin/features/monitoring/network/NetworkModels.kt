@@ -6,6 +6,7 @@ package features.monitoring.network
 import engine.network.isIpv4Address
 import engine.network.isIpv6Address
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -57,18 +58,15 @@ internal enum class PublicProbeError {
 }
 
 internal sealed interface PublicProbeAttempt {
-    val endpointHost: String
-
     data class Success(
         val address: String,
         val durationMillis: Long,
-        override val endpointHost: String,
-        val target: ProbeTarget = ProbeTarget.General,
         val country: String = "",
         val countryCode: String = "",
         val region: String = "",
         val city: String = "",
         val isp: String = "",
+        val asn: String = "",
         val colo: String = "",
         val warp: String = "",
     ) : PublicProbeAttempt
@@ -76,29 +74,24 @@ internal sealed interface PublicProbeAttempt {
     data class Failure(
         val error: PublicProbeError,
         val message: String,
-        override val endpointHost: String,
     ) : PublicProbeAttempt
 }
 
 internal data class PublicAddressProbeResult(
     val address: String = "",
     val durationMillis: Long? = null,
-    val endpointHost: String = "",
-    val updatedAtMillis: Long = 0L,
     val error: PublicProbeError? = null,
     val errorMessage: String = "",
-    val stale: Boolean = false,
-    val target: ProbeTarget = ProbeTarget.General,
     val country: String = "",
     val countryCode: String = "",
     val region: String = "",
     val city: String = "",
     val isp: String = "",
+    val asn: String = "",
     val colo: String = "",
     val warp: String = "",
 ) {
     fun locationSummary(coloLabel: String): String {
-        val emoji = countryCodeToEmoji(countryCode)
         val parts = mutableListOf<String>()
         if (country.isNotBlank()) parts += country
         val regionAndCity = listOf(region, city)
@@ -109,34 +102,31 @@ internal data class PublicAddressProbeResult(
         if (colo.isNotBlank()) {
             parts += coloLabel
         }
-        if (isp.isNotBlank()) parts += isp
-        if (warp.equals("on", ignoreCase = true)) {
-            parts += "WARP"
-        }
-        val text = parts.joinToString(" · ")
-        return if (emoji.isNotBlank()) "$emoji $text" else text
+        return parts.joinToString(" · ")
     }
 }
 
 internal data class PublicNetworkProbeState(
-    val ipv4: PublicAddressProbeResult = PublicAddressProbeResult(target = ProbeTarget.General),
-    val ipv6: PublicAddressProbeResult = PublicAddressProbeResult(target = ProbeTarget.General),
-    val cloudflareIpv4: PublicAddressProbeResult = PublicAddressProbeResult(target = ProbeTarget.Cloudflare),
-    val cloudflareIpv6: PublicAddressProbeResult = PublicAddressProbeResult(target = ProbeTarget.Cloudflare),
-    val refreshing: Boolean = false,
-    val lastCompletedAtMillis: Long = 0L,
-)
+    val ipv4: PublicAddressProbeResult = PublicAddressProbeResult(),
+    val ipv6: PublicAddressProbeResult = PublicAddressProbeResult(),
+    val cloudflareIpv4: PublicAddressProbeResult = PublicAddressProbeResult(),
+    val cloudflareIpv6: PublicAddressProbeResult = PublicAddressProbeResult(),
+    val refreshingFamilies: List<AddressFamily> = emptyList(),
+) {
+    val refreshing: Boolean
+        get() = refreshingFamilies.isNotEmpty()
+}
 
 internal object PublicNetworkProbeMemoryCache {
     private var state = PublicNetworkProbeState()
     private var lastPageSessionId: String? = null
 
     @Synchronized
-    fun read(): PublicNetworkProbeState = state.copy(refreshing = false)
+    fun read(): PublicNetworkProbeState = state
 
     @Synchronized
     fun write(next: PublicNetworkProbeState) {
-        state = next.copy(refreshing = false)
+        state = next.copy(refreshingFamilies = emptyList())
     }
 
     @Synchronized
@@ -156,6 +146,7 @@ internal data class ParsedPublicProbeAddress(
     val isp: String = "",
     val colo: String = "",
     val warp: String = "",
+    val asn: String = "",
 )
 
 internal fun countryCodeToEmoji(countryCode: String?): String {
@@ -243,6 +234,8 @@ internal fun parsePublicProbeOutcome(
             val city = json["city"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
             val isp = (json["organization_name"] ?: json["organization"] ?: json["isp"] ?: json["org"])
                 ?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val asn = (json["asn"] as? JsonPrimitive)?.contentOrNull?.toUIntOrNull()
+                ?.let { "AS$it" }.orEmpty()
 
             PublicProbeParseOutcome.Success(
                 ParsedPublicProbeAddress(
@@ -252,6 +245,7 @@ internal fun parsePublicProbeOutcome(
                     region = region,
                     city = city,
                     isp = isp,
+                    asn = asn,
                 ),
             )
         }.getOrDefault(PublicProbeParseOutcome.Invalid)
@@ -287,72 +281,53 @@ internal data class FamilyProbeBatch(
     val cloudflare: PublicProbeAttempt,
 )
 
-internal fun applyPublicProbeAttempts(
-    previous: PublicNetworkProbeState,
-    batch: PublicProbeBatch,
-    completedAtMillis: Long,
-): PublicNetworkProbeState {
-    return PublicNetworkProbeState(
-        ipv4 = previous.ipv4.applyAttempt(batch.ipv4, completedAtMillis),
-        ipv6 = previous.ipv6.applyAttempt(batch.ipv6, completedAtMillis),
-        cloudflareIpv4 = previous.cloudflareIpv4.applyAttempt(batch.cloudflareIpv4, completedAtMillis),
-        cloudflareIpv6 = previous.cloudflareIpv6.applyAttempt(batch.cloudflareIpv6, completedAtMillis),
-        refreshing = false,
-        lastCompletedAtMillis = completedAtMillis,
+internal fun applyPublicProbeAttempts(batch: PublicProbeBatch): PublicNetworkProbeState =
+    PublicNetworkProbeState(
+        ipv4 = batch.ipv4.toResult(),
+        ipv6 = batch.ipv6.toResult(),
+        cloudflareIpv4 = batch.cloudflareIpv4.toResult(),
+        cloudflareIpv6 = batch.cloudflareIpv6.toResult(),
     )
-}
 
 internal fun applyPublicProbeAttempt(
     previous: PublicNetworkProbeState,
     family: AddressFamily,
     batch: FamilyProbeBatch,
-    completedAtMillis: Long,
 ): PublicNetworkProbeState {
     return when (family) {
         AddressFamily.Ipv4 -> previous.copy(
-            ipv4 = previous.ipv4.applyAttempt(batch.general, completedAtMillis),
-            cloudflareIpv4 = previous.cloudflareIpv4.applyAttempt(batch.cloudflare, completedAtMillis),
-            refreshing = false,
-            lastCompletedAtMillis = completedAtMillis,
+            ipv4 = batch.general.toResult(),
+            cloudflareIpv4 = batch.cloudflare.toResult(),
+            refreshingFamilies = emptyList(),
         )
         AddressFamily.Ipv6 -> previous.copy(
-            ipv6 = previous.ipv6.applyAttempt(batch.general, completedAtMillis),
-            cloudflareIpv6 = previous.cloudflareIpv6.applyAttempt(batch.cloudflare, completedAtMillis),
-            refreshing = false,
-            lastCompletedAtMillis = completedAtMillis,
+            ipv6 = batch.general.toResult(),
+            cloudflareIpv6 = batch.cloudflare.toResult(),
+            refreshingFamilies = emptyList(),
         )
     }
 }
 
-private fun PublicAddressProbeResult.applyAttempt(
-    attempt: PublicProbeAttempt,
-    completedAtMillis: Long,
-): PublicAddressProbeResult {
-    return when (attempt) {
+internal fun PublicProbeAttempt.toResult(): PublicAddressProbeResult =
+    when (this) {
         is PublicProbeAttempt.Success -> PublicAddressProbeResult(
-            address = attempt.address,
-            durationMillis = attempt.durationMillis,
-            endpointHost = attempt.endpointHost,
-            updatedAtMillis = completedAtMillis,
-            target = attempt.target,
-            country = attempt.country,
-            countryCode = attempt.countryCode,
-            region = attempt.region,
-            city = attempt.city,
-            isp = attempt.isp,
-            colo = attempt.colo,
-            warp = attempt.warp,
+            address = address,
+            durationMillis = durationMillis,
+            country = country,
+            countryCode = countryCode,
+            region = region,
+            city = city,
+            isp = isp,
+            asn = asn,
+            colo = colo,
+            warp = warp,
         )
 
-        is PublicProbeAttempt.Failure -> copy(
-            address = if (attempt.error == PublicProbeError.Unavailable) "" else address,
-            endpointHost = attempt.endpointHost,
-            error = attempt.error,
-            errorMessage = attempt.message,
-            stale = if (attempt.error == PublicProbeError.Unavailable) false else address.isNotEmpty(),
+        is PublicProbeAttempt.Failure -> PublicAddressProbeResult(
+            error = error,
+            errorMessage = message,
         )
     }
-}
 
 internal val DefaultPublicProbeEndpoints = listOf(
     PublicProbeEndpoint(

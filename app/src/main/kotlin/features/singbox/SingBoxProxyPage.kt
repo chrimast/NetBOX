@@ -23,7 +23,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -52,6 +52,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -89,6 +90,8 @@ import app.LocalUpdateAppState
 import app.R
 import app.collectAppState
 import app.isManagedSingBoxTag
+import app.managedOutboundGroupLandingTag
+import app.outboundSelectionTag
 import app.managedOutboundGroupSelectorTag
 import app.modes.SingBoxProxyGroupLayoutExpandable
 import app.modes.SingBoxProxyGroupLayoutTabs
@@ -102,12 +105,18 @@ import app.modes.SingBoxProxySortName
 import app.selectableManagedOutbounds
 import app.withSelectorSelection
 import engine.singbox.config.APP_GLOBAL_SELECTOR
+import engine.singbox.config.parseSingBoxJson
 import engine.singbox.plugin.PluginOutbounds
+import engine.singbox.plugin.xrayOnlyVlessFeatures
 import engine.singbox.runtime.SingBoxProxiesState
+import engine.singbox.runtime.canStartUserDelayTest
+import engine.singbox.runtime.canStartProxyDelayTest
+import engine.singbox.runtime.allDelayTestingBaselines
 import engine.singbox.runtime.SingBoxProxyGroup
 import engine.singbox.runtime.SingBoxProxyNode
 import engine.singbox.runtime.SingBoxRuntimeState
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -127,12 +136,15 @@ import ui.layout.pageContentPaddingWithCutout
 import ui.layout.pageListPadding
 import ui.theme.AsteriskMotion
 import kotlin.math.roundToInt
+import kotlin.time.Duration.Companion.milliseconds
 import ui.icons.AsteriskIcons as Icons
 
 private data class SingBoxProxyPageRuntimeState(
     val proxies: SingBoxProxiesState,
     val proxiesRefreshing: Boolean,
     val delayTestingTarget: String?,
+    val nodeDelayTesting: Set<String>,
+    val userDelayTestAllowed: Boolean,
     val delayTestingCompleted: Int,
     val delayTestingTotal: Int,
     val delayTestingBaselines: Map<String, Long>,
@@ -144,11 +156,19 @@ private fun SingBoxRuntimeState.toProxyPageRuntimeState() = SingBoxProxyPageRunt
     proxies = proxies,
     proxiesRefreshing = proxiesRefreshing,
     delayTestingTarget = delayTestingTarget,
+    nodeDelayTesting = nodeDelayTesting.keys,
+    userDelayTestAllowed = canStartUserDelayTest,
     delayTestingCompleted = delayTestingCompleted,
     delayTestingTotal = delayTestingTotal,
-    delayTestingBaselines = delayTestingBaselines,
+    delayTestingBaselines = allDelayTestingBaselines,
     delayFailedNodes = delayFailureBaselines.keys,
     lastError = lastError,
+)
+
+private data class SingBoxDelaySortSnapshot(
+    val proxies: SingBoxProxiesState,
+    val baselines: Map<String, Long>,
+    val failedNodes: Set<String>,
 )
 
 private fun AppServices.singBoxProxyPageRuntimeSnapshot() =
@@ -172,7 +192,6 @@ fun SingBoxProxyPage(
     val runtimeUnavailableMessage = stringResource(R.string.sing_box_proxies_runtime_unavailable)
     val selectFailedMessage = stringResource(R.string.sing_box_proxies_select_failed)
     val delayFailedMessage = stringResource(R.string.sing_box_proxies_delay_failed)
-    val delayDoneMessage = stringResource(R.string.sing_box_proxies_delay_done)
 
     LaunchedEffect(
         services.singBoxRuntime,
@@ -198,16 +217,45 @@ fun SingBoxProxyPage(
     val globalGroupName = stringResource(R.string.routing_global)
     val unavailableLabel = stringResource(R.string.common_unavailable)
     val outboundChoices = selectableManagedOutbounds(appState)
-    // Plugin outbounds run as core `socks` outbounds; show the protocol they carry.
-    val outboundProtocolTypes = remember(appState.outbounds, appState.pluginProtocols) {
-        appState.outbounds
-            .filter { outbound -> PluginOutbounds.requirementFor(outbound.type, appState.pluginProtocols) != null }
-            .associate { outbound -> outbound.tag to outbound.type }
+    val landingTagsByMember = remember(appState.outbounds) {
+        appState.outbounds.associate { it.tag to managedOutboundGroupLandingTag(it.id) }
     }
-    val outboundDisplayNames = outboundChoices.associate { choice ->
+    val runtimeTags = proxies.groups.flatMap { group -> listOf(group.name) + group.all }.distinct()
+    val choicesByTag = outboundChoices.associateBy { it.tag }
+    val choicesWithLanding = outboundChoices + outboundChoices.mapNotNull { choice ->
+        landingTagsByMember[choice.tag]?.let { choice.copy(tag = it) }
+    } + runtimeTags.mapNotNull { tag ->
+        val source = appState.outboundSelectionTag(tag)
+        if (source == tag || landingTagsByMember[source] == tag) null
+        else choicesByTag[source]?.copy(tag = tag)
+    }
+    // Plugin outbounds run as core `socks` outbounds; show the protocol they carry.
+    val outboundProtocolTypes = remember(
+        appState.outboundGroups, appState.outbounds, appState.selectors, appState.pluginProtocols, runtimeTags,
+    ) {
+        val types = appState.outbounds.associate { it.tag to it.type } + appState.selectors.associate { it.tag to it.type }
+        val landings = appState.outboundGroups.associate { it.id to it.landing }
+        buildMap {
+            appState.outbounds.forEach { outbound ->
+                types[landings[outbound.groupId]]?.let { type -> put(managedOutboundGroupLandingTag(outbound.id), type) }
+                val plugin = PluginOutbounds.requirementFor(outbound.type, appState.pluginProtocols) {
+                    runCatching { parseSingBoxJson(outbound.json).xrayOnlyVlessFeatures().isNotEmpty() }
+                        .getOrDefault(false)
+                }
+                if (plugin != null) {
+                    put(outbound.tag, outbound.type)
+                }
+            }
+            runtimeTags.forEach { tag ->
+                val source = appState.outboundSelectionTag(tag)
+                if (tag != source && landingTagsByMember[source] != tag) types[source]?.let { put(tag, it) }
+            }
+        }
+    }
+    val outboundDisplayNames = choicesWithLanding.associate { choice ->
         choice.tag to choice.localizedLabel()
     }
-    val outboundDisplayNamesWithoutGroup = outboundChoices.associate { choice ->
+    val outboundDisplayNamesWithoutGroup = choicesWithLanding.associate { choice ->
         choice.tag to choice.localizedLabel(includeGroupName = false)
     }
     val managedGroupNames = appState.outboundGroups.associate { group ->
@@ -250,6 +298,24 @@ fun SingBoxProxyPage(
     val resolvedSelectedGroupName = selectedGroupName.takeIf { groupName -> groupName in groupNames }
         ?: groupNames.firstOrNull().orEmpty()
     val testingTarget = runtimeState.delayTestingTarget
+    val delaySortEnabled = appState.singBoxProxySort == SingBoxProxySortDelay
+    val refreshDelaySort = delaySortEnabled && (testingTarget != null || runtimeState.nodeDelayTesting.isNotEmpty())
+    val latestDelaySort = rememberUpdatedState(
+        SingBoxDelaySortSnapshot(visibleProxies, runtimeState.delayTestingBaselines, runtimeState.delayFailedNodes),
+    )
+    var delaySortSnapshot by remember { mutableStateOf<SingBoxDelaySortSnapshot?>(null) }
+    LaunchedEffect(refreshDelaySort) {
+        if (!refreshDelaySort) {
+            delaySortSnapshot = null
+            return@LaunchedEffect
+        }
+        delaySortSnapshot = latestDelaySort.value
+        while (true) {
+            delay(3_000L.milliseconds)
+            delaySortSnapshot = latestDelaySort.value
+        }
+    }
+    val sortSnapshot = if (refreshDelaySort) delaySortSnapshot ?: latestDelaySort.value else latestDelaySort.value
     var searchQuery by rememberSaveable { mutableStateOf("") }
     val selectedGroup = visibleProxies.groups.firstOrNull { group -> group.name == resolvedSelectedGroupName }
     val groupLayout = if (appState.singBoxProxyGroupLayout == SingBoxProxyGroupLayoutExpandable) {
@@ -260,6 +326,7 @@ fun SingBoxProxyPage(
     val proxyLayout = resolveSingBoxProxyLayout(appState.singBoxProxyLayout, isWideScreen)
     val columns = resolveSingBoxProxyColumns(proxyLayout)
     var pendingSelections by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    val selectionRequests = remember { mutableMapOf<String, Any>() }
     var locateRequestTrigger by remember { mutableIntStateOf(0) }
     var expandedGroupNames by rememberSaveable { mutableStateOf<Set<String>>(emptySet()) }
     val keyword = searchQuery.trim()
@@ -283,14 +350,6 @@ fun SingBoxProxyPage(
         val lastIndex = groupNames.lastIndex
         if (groupLayout == SingBoxProxyGroupLayoutTabs && lastIndex >= 0 && groupPagerState.currentPage > lastIndex) {
             groupPagerState.scrollToPage(lastIndex)
-        }
-    }
-
-    LaunchedEffect(visibleProxies.groups) {
-        if (pendingSelections.isEmpty()) return@LaunchedEffect
-        pendingSelections = pendingSelections.filter { (groupName, proxyName) ->
-            val group = visibleProxies.groups.firstOrNull { item -> item.name == groupName } ?: return@filter false
-            group.now != proxyName && proxyName in group.all
         }
     }
 
@@ -338,10 +397,16 @@ fun SingBoxProxyPage(
         val pendingProxyName = pendingSelections[group.name]
         if (pendingProxyName == node.name || (pendingProxyName == null && group.now == node.name)) return
         pendingSelections = pendingSelections + (group.name to node.name)
+        val request = Any()
+        selectionRequests[group.name] = request
         // Finish the DNS transaction even if this page leaves composition.
         services.appScope.launch(Dispatchers.Main.immediate) {
             services.singBoxRuntime.selectProxy(appState, group.name, node.name)
                 .onSuccess {
+                    if (selectionRequests[group.name] === request) {
+                        pendingSelections = pendingSelections - group.name
+                        selectionRequests.remove(group.name)
+                    }
                     if (isSingBoxProxySelectionPersistent(group)) {
                         updateAppState { state ->
                             state.withSelectorSelection(group.name, node.name)
@@ -349,8 +414,9 @@ fun SingBoxProxyPage(
                     }
                 }
                 .onFailure { error ->
-                    if (pendingSelections[group.name] == node.name) {
+                    if (selectionRequests[group.name] === request) {
                         pendingSelections = pendingSelections - group.name
+                        selectionRequests.remove(group.name)
                     }
                     tipNotifier.showError(error, selectFailedMessage)
                 }
@@ -358,30 +424,21 @@ fun SingBoxProxyPage(
     }
 
     fun testGroup(group: SingBoxProxyGroup) {
-        if (!requireRuntime() || testingTarget != null) return
+        if (!requireRuntime() || !runtimeState.userDelayTestAllowed) return
         val stateSnapshot = appState
         val groupName = group.name
         services.appScope.launch {
             services.singBoxRuntime.testGroupDelay(stateSnapshot, groupName)
-                .onSuccess { tipNotifier.show(delayDoneMessage) }
                 .onFailure { error -> tipNotifier.showError(error, delayFailedMessage) }
         }
     }
 
     fun testProxy(node: SingBoxProxyNode) {
-        if (!requireRuntime() || testingTarget != null) return
+        if (!requireRuntime() || !services.singBoxRuntime.state.value.canStartProxyDelayTest(node.name)) return
         val stateSnapshot = appState
         val proxyName = node.name
         services.appScope.launch {
             services.singBoxRuntime.testProxyDelay(stateSnapshot, proxyName)
-                .onSuccess { result ->
-                    val message = if (didSingBoxProxyDelayTestSucceed(result)) {
-                        delayDoneMessage
-                    } else {
-                        delayFailedMessage
-                    }
-                    tipNotifier.show(message)
-                }
                 .onFailure { error -> tipNotifier.showError(error, delayFailedMessage) }
         }
     }
@@ -464,23 +521,21 @@ fun SingBoxProxyPage(
                 Box {
                     if (expandable) {
                         val sections = remember(
-                            visibleProxies,
+                            sortSnapshot,
                             keyword,
                             appState.singBoxProxySort,
                             managedGroupNames,
                             outboundDisplayNames,
                             outboundDisplayNamesWithoutGroup,
-                            runtimeState.delayTestingBaselines,
-                            runtimeState.delayFailedNodes,
                         ) {
                             reduceSingBoxProxyGroupSections(
-                                proxies = visibleProxies,
+                                proxies = sortSnapshot.proxies,
                                 query = keyword,
                                 sort = appState.singBoxProxySort,
                                 displayNamesForGroup = ::groupNodeDisplayNames,
                                 protocolTypes = outboundProtocolTypes,
-                                testingBaselines = runtimeState.delayTestingBaselines,
-                                failedNodes = runtimeState.delayFailedNodes,
+                                testingBaselines = sortSnapshot.baselines,
+                                failedNodes = sortSnapshot.failedNodes,
                             )
                         }
                         fun isExpanded(group: SingBoxProxyGroup) = if (keyword.isNotEmpty()) {
@@ -526,7 +581,8 @@ fun SingBoxProxyPage(
                                     SingBoxProxyEmptyCard()
                                 }
                             }
-                            sections.forEach { (group, nodes) ->
+                            sections.forEach { (sampledGroup, nodes) ->
+                                val group = visibleProxies.groups.firstOrNull { it.name == sampledGroup.name } ?: sampledGroup
                                 val expanded = isExpanded(group)
                                 val currentName = pendingSelections[group.name] ?: group.now
                                 val displayNames = groupNodeDisplayNames(group)
@@ -540,10 +596,10 @@ fun SingBoxProxyPage(
                                         currentDisplayName = displayNames[currentName]
                                             ?: currentName.visibleRuntimeName(unavailableLabel),
                                         expanded = expanded,
-                                        testing = testingTarget == group.name,
+                                        testing = !runtimeState.userDelayTestAllowed && testingTarget == group.name,
                                         testingCompleted = runtimeState.delayTestingCompleted,
                                         testingTotal = runtimeState.delayTestingTotal,
-                                        delayTestEnabled = runtimeAvailable && testingTarget == null,
+                                        delayTestEnabled = runtimeAvailable && runtimeState.userDelayTestAllowed,
                                         canLocate = currentName in nodes,
                                         onToggle = {
                                             selectedGroupName = group.name
@@ -581,11 +637,11 @@ fun SingBoxProxyPage(
                                             )
                                         }
                                     }
-                                    items(
+                                    itemsIndexed(
                                         items = nodes,
-                                        key = { "node:${group.name.length}:${group.name}:$it" },
-                                        contentType = { "node" },
-                                    ) { nodeName ->
+                                        key = { index, name -> singBoxProxyNodeGridItemKey(name, index, delaySortEnabled, group.name) },
+                                        contentType = { _, _ -> "node" },
+                                    ) { _, nodeName ->
                                         val node = proxies.node(nodeName)
                                         val selectionBehavior = resolveSingBoxProxySelectionBehavior(group, runtimeAvailable)
                                         val onSelect: (() -> Unit)? = if (selectionBehavior.canSelect) {
@@ -600,7 +656,7 @@ fun SingBoxProxyPage(
                                             protocolType = outboundProtocolTypes[node.name] ?: node.type,
                                             selected = isSingBoxProxyNodeCurrent(group, node.name, pendingSelections),
                                             selectionEnabled = selectionBehavior.cardEnabled,
-                                            delayTestEnabled = runtimeAvailable && testingTarget == null,
+                                            delayTestEnabled = runtimeAvailable,
                                             compact = columns > 1,
                                             delayStatus = resolveSingBoxProxyDelayStatus(
                                                 nodeName = node.name,
@@ -609,7 +665,7 @@ fun SingBoxProxyPage(
                                                 testingBaselines = runtimeState.delayTestingBaselines,
                                                 failedNodes = runtimeState.delayFailedNodes,
                                             ),
-                                            testing = testingTarget == node.name,
+                                            testing = node.name in runtimeState.nodeDelayTesting || node.name in runtimeState.delayTestingBaselines,
                                             onSelect = onSelect,
                                             onDelayTest = { testProxy(node) },
                                             modifier = Modifier.animateItem(
@@ -628,24 +684,23 @@ fun SingBoxProxyPage(
                         verticalAlignment = Alignment.Top,
                     ) { page ->
                         val group = visibleProxies.groups.getOrNull(page)
+                        val sortGroup = sortSnapshot.proxies.groups.firstOrNull { it.name == group?.name }
                         val pageDisplayNames = groupNodeDisplayNames(group)
                         val pageNodes = remember(
-                            group,
-                            visibleProxies,
+                            sortGroup,
+                            sortSnapshot,
                             searchQuery,
                             appState.singBoxProxySort,
                             pageDisplayNames,
-                            runtimeState.delayTestingBaselines,
-                            runtimeState.delayFailedNodes,
                         ) {
                             reduceSingBoxProxyNodeNames(
-                                group = group,
-                                proxies = visibleProxies,
+                                group = sortGroup,
+                                proxies = sortSnapshot.proxies,
                                 query = searchQuery,
                                 sort = resolveSingBoxProxySort(appState.singBoxProxySort),
                                 displayNames = pageDisplayNames,
-                                testingBaselines = runtimeState.delayTestingBaselines,
-                                failedNodes = runtimeState.delayFailedNodes,
+                                testingBaselines = sortSnapshot.baselines,
+                                failedNodes = sortSnapshot.failedNodes,
                                 protocolTypes = outboundProtocolTypes,
                             )
                         }
@@ -703,10 +758,10 @@ fun SingBoxProxyPage(
                                         SingBoxProxyEmptyCard()
                                     }
                                 } else {
-                                    items(
+                                    itemsIndexed(
                                         items = pageNodes,
-                                        key = { nodeName -> "${group.name}:$nodeName" },
-                                    ) { nodeName ->
+                                        key = { index, name -> singBoxProxyNodeGridItemKey(name, index, delaySortEnabled, group.name) },
+                                    ) { _, nodeName ->
                                         val node = proxies.node(nodeName)
                                         val selectionBehavior =
                                             resolveSingBoxProxySelectionBehavior(
@@ -733,7 +788,7 @@ fun SingBoxProxyPage(
                                                 pendingSelections = pendingSelections,
                                             ),
                                             selectionEnabled = selectionBehavior.cardEnabled,
-                                            delayTestEnabled = runtimeAvailable && testingTarget == null,
+                                            delayTestEnabled = runtimeAvailable,
                                             compact = columns > 1,
                                             delayStatus = resolveSingBoxProxyDelayStatus(
                                                 nodeName = node.name,
@@ -744,7 +799,7 @@ fun SingBoxProxyPage(
                                                     runtimeState.delayTestingBaselines,
                                                 failedNodes = runtimeState.delayFailedNodes,
                                             ),
-                                            testing = testingTarget == node.name,
+                                            testing = node.name in runtimeState.nodeDelayTesting || node.name in runtimeState.delayTestingBaselines,
                                             onSelect = onSelect,
                                             onDelayTest = { testProxy(node) },
                                         )
@@ -755,8 +810,8 @@ fun SingBoxProxyPage(
                     }
                     selectedGroup?.takeIf { !expandable }?.let { group ->
                         ProxyFloatingActions(
-                            runtimeAvailable = runtimeAvailable,
-                            testing = testingTarget == group.name,
+                            runtimeAvailable = runtimeAvailable && runtimeState.userDelayTestAllowed,
+                            testing = !runtimeState.userDelayTestAllowed && testingTarget == group.name,
                             testingCompleted = runtimeState.delayTestingCompleted,
                             testingTotal = runtimeState.delayTestingTotal,
                             canLocate = (pendingSelections[group.name] ?: group.now).isNotBlank(),
@@ -1390,7 +1445,7 @@ private fun ProtocolDelayLine(
                 .fillMaxWidth()
                 .height(24.dp)
                 .clip(ui.theme.AsteriskShapeTokens.Pill)
-                .clickable(enabled = enabled, onClick = onClick),
+                .clickable(enabled = enabled, onClick = { if (!testing) onClick() }),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -1604,14 +1659,7 @@ private fun delayColor(
     return when (delayStatus) {
         SingBoxProxyDelayStatus.NotTested, SingBoxProxyDelayStatus.Testing -> MaterialTheme.colorScheme.onSurfaceVariant
         SingBoxProxyDelayStatus.Failed -> if (darkTheme) Color(0xFFF12522) else Color(0xFFE94634)
-        SingBoxProxyDelayStatus.Measured -> when {
-            delay == null -> MaterialTheme.colorScheme.onSurfaceVariant
-            delay < 0 -> if (darkTheme) Color(0xFFF12522) else Color(0xFFE94634)
-            delay < 300 -> if (darkTheme) Color(0xFF6BD58A) else Color(0xFF128A3C)
-            delay < 600 -> if (darkTheme) Color(0xFFFFC857) else Color(0xFFD18A00)
-            delay < 900 -> if (darkTheme) Color(0xFFFF9B63) else Color(0xFFE06400)
-            else -> if (darkTheme) Color(0xFFF12522) else Color(0xFFE94634)
-        }
+        SingBoxProxyDelayStatus.Measured -> singBoxDelayTint(delay)
     }
 }
 

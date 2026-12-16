@@ -10,6 +10,7 @@ import engine.root.daemon.control.AsteriskdEventType
 import engine.root.daemon.control.AsteriskdPhase
 import engine.root.daemon.control.AsteriskdResultCode
 import engine.root.daemon.control.AsteriskdSnapshot
+import engine.root.runtime.RootPrivateDnsException
 import features.logs.AndroidAppLogger
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -98,7 +99,7 @@ internal class AsteriskdClient(
                 stream::accept,
             )
             if (result.stderr.isNotBlank()) {
-                runCatching { AndroidAppLogger.warn(LogTag, "root_watch exit=${result.errno} stderr=${result.stderr.take(512)}") }
+                val _ = runCatching { AndroidAppLogger.warn(LogTag, "root_watch exit=${result.errno}") }
             }
             stream.runningSnapshot?.let { return it }
             if (stream.retryWhenUnbound) {
@@ -126,9 +127,7 @@ internal class AsteriskdClient(
         }.getOrElse { error ->
             AndroidAppLogger.error(
                 LogTag,
-                "invalid_control_response request=$requestId errno=${result.errno} " +
-                    "stdout=${result.stdout} stderr=${result.stderr}",
-                error,
+                "invalid_control_response request=$requestId errno=${result.errno} type=${error.javaClass.simpleName}",
             )
             throw error
         }
@@ -186,7 +185,7 @@ internal class AsteriskdClient(
             if (terminalEventReceived) return WatchTermination.FinalEvent
             if (notRunningReceived) return WatchTermination.NotRunning
             if (!initialReceived && result.stderr.isNotBlank()) {
-                AndroidAppLogger.warn(LogTag, "asteriskd watch disconnected: ${result.stderr}")
+                AndroidAppLogger.warn(LogTag, "asteriskd watch disconnected errno=${result.errno}")
             }
             return WatchTermination.Disconnected
         }
@@ -230,19 +229,24 @@ internal class AsteriskdClient(
             if (event.type == AsteriskdEventType.Failed ||
                 event.snapshot.phase == AsteriskdPhase.Failed
             ) {
-                error(
-                    event.details?.message
-                        ?: event.snapshot.error?.message
-                        ?: "asteriskd entered failed phase",
-                )
+                fail(event.snapshot, event.details?.message)
             }
             inspect(event.snapshot)
         }
 
-        private fun inspect(snapshot: AsteriskdSnapshot) {
-            if (snapshot.phase == AsteriskdPhase.Failed) {
-                error(snapshot.error?.message ?: "asteriskd entered failed phase")
+        private fun fail(snapshot: AsteriskdSnapshot, message: String? = null): Nothing {
+            val dns = snapshot.dnsEnhancement
+            val reason = dns.reason
+            if (dns.required && reason != null && reason.startsWith("CACHE_ERROR ") &&
+                " reason=private-dns " in reason
+            ) {
+                throw RootPrivateDnsException(reason)
             }
+            error(message ?: snapshot.error?.message ?: "asteriskd entered failed phase")
+        }
+
+        private fun inspect(snapshot: AsteriskdSnapshot) {
+            if (snapshot.phase == AsteriskdPhase.Failed) fail(snapshot)
             if (snapshot.phase == AsteriskdPhase.Running) {
                 runningSnapshot = snapshot
                 return

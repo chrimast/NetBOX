@@ -4,6 +4,9 @@
 package features.monitoring
 
 import engine.singbox.runtime.SingBoxConnectionsState
+import engine.singbox.runtime.SingBoxTrafficSample
+import engine.singbox.runtime.connectionCounts
+import features.monitoring.dns.DnsRecord
 import features.monitoring.resource.ProcessStatsSample
 import features.monitoring.resource.ProcessStatsSourceKind
 import features.monitoring.network.LocalNetworkSnapshot
@@ -30,8 +33,22 @@ internal enum class ConnectionMonitorStatus {
     Error,
 }
 
+internal const val ConnectionOverlayTrafficSampleLimit = 32
+
+internal data class ConnectionOverlayStats(
+    val uploadRate: Long? = null,
+    val downloadRate: Long? = null,
+    val sessionUploadBytes: Long? = null,
+    val sessionDownloadBytes: Long? = null,
+    val trafficSamples: List<SingBoxTrafficSample> = emptyList(),
+    val cpuPercent: Double? = null,
+    val memoryBytes: Long? = null,
+)
+
 internal data class MonitoringConnectionsSummary(
     val activeCount: Int? = null,
+    val directCount: Int? = null,
+    val proxyCount: Int? = null,
     val uploadBytesPerSecond: Long? = null,
     val downloadBytesPerSecond: Long? = null,
     val sessionUploadBytes: Long? = null,
@@ -53,29 +70,15 @@ internal data class MonitoringConnectionsFocusState(
 internal fun buildMonitoringConnectionsFocusState(
     summary: MonitoringConnectionsSummary,
 ): MonitoringConnectionsFocusState {
-    var proxyCount = 0
-    var directCount = 0
-    summary.snapshot.connections.forEach { connection ->
-        when (connection.resolvedConnectionRoute()) {
-            ConnectionRouteKind.Proxy -> proxyCount += 1
-            ConnectionRouteKind.Direct -> directCount += 1
-            null -> Unit
-        }
-    }
+    val counts = summary.snapshot.connections.connectionCounts()
     return MonitoringConnectionsFocusState(
         status = summary.status,
         activeCount = summary.activeCount,
-        proxyCount = proxyCount,
-        directCount = directCount,
+        proxyCount = counts.proxyCount,
+        directCount = counts.directCount,
         error = summary.error,
     )
 }
-
-internal data class MonitoringTrafficSpeedSample(
-    val timestampMillis: Long,
-    val uploadBytesPerSecond: Long,
-    val downloadBytesPerSecond: Long,
-)
 
 internal data class MonitoringTrafficSummary(
     val uploadBytesPerSecond: Long? = null,
@@ -86,13 +89,18 @@ internal data class MonitoringTrafficSummary(
     val sevenDays: TrafficBytes = TrafficBytes(),
     val thirtyDays: TrafficBytes = TrafficBytes(),
     val dailyTotals: Map<String, TrafficBytes> = emptyMap(),
-    val speedSamples: List<MonitoringTrafficSpeedSample> = emptyList(),
 )
 
 internal data class MonitoringNetworkSummary(
     val proxyConnected: Boolean = false,
     val local: LocalNetworkSnapshot = LocalNetworkSnapshot(),
     val publicProbe: PublicNetworkProbeState = PublicNetworkProbeState(),
+)
+
+internal data class MonitoringDnsSummary(
+    val records: List<DnsRecord> = emptyList(),
+    val status: ConnectionMonitorStatus = ConnectionMonitorStatus.ServiceStopped,
+    val unsupported: Boolean = false,
 )
 
 internal data class MonitoringState(

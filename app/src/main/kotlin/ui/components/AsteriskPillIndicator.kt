@@ -17,58 +17,21 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.platform.LocalLayoutDirection
-import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.Dp
 import ui.theme.AsteriskMotion
 import ui.theme.LocalReduceMotion
 
-/** Full-width sliding highlight for the service mode switch. */
+/** Shared tint for navigation items, top-bar options and service controls. */
 @Composable
-internal fun Modifier.asteriskPillIndicator(
-    selectedIndex: Int,
-    itemCount: Int,
-    enabled: Boolean = true,
-): Modifier {
-    val position = animateFloatAsState(
-        targetValue = selectedIndex.coerceIn(0, (itemCount - 1).coerceAtLeast(0)).toFloat(),
-        animationSpec = AsteriskMotion.fastSpatial(),
-        label = "pill-indicator-position",
-    )
-    val color = animateColorAsState(
-        targetValue = asteriskPillSelectionColor(enabled),
-        animationSpec = AsteriskMotion.fastEffects(),
-        label = "pill-indicator-color",
-    )
-    val layoutDirection = LocalLayoutDirection.current
-    return drawBehind {
-        if (itemCount <= 0) return@drawBehind
-        val segmentWidth = size.width / itemCount
-        val logicalPosition = position.value.coerceIn(0f, (itemCount - 1).toFloat())
-        val physicalPosition = if (layoutDirection == LayoutDirection.Rtl) {
-            itemCount - 1 - logicalPosition
-        } else {
-            logicalPosition
-        }
-        drawRoundRect(
-            color = color.value,
-            topLeft = Offset(physicalPosition * segmentWidth, 0f),
-            size = Size(segmentWidth, size.height),
-            cornerRadius = CornerRadius(size.height / 2f),
-        )
-    }
-}
-
-/** Keep the navigation and mode-control tint identical while their motion differs. */
-@Composable
-private fun asteriskPillSelectionColor(enabled: Boolean = true): Color {
+internal fun asteriskPillSelectionColor(): Color {
     val colors = MaterialTheme.colorScheme
     val tintAlpha = if (colors.surface.luminance() < 0.5f) 0.18f else 0.12f
-    return colors.primary.copy(alpha = tintAlpha * if (enabled) 1f else 0.55f)
+    return colors.primary.copy(alpha = tintAlpha)
 }
 
 /** Fade and expand at this item's center, never travel across other destinations. */
 @Composable
-internal fun Modifier.asteriskNavigationSelection(selected: Boolean): Modifier {
+internal fun Modifier.asteriskNavigationSelection(selected: Boolean, cornerRadius: Dp? = null): Modifier {
     val reduceMotion = LocalReduceMotion.current
     val opacity = animateFloatAsState(
         targetValue = if (selected) 1f else 0f,
@@ -99,7 +62,9 @@ internal fun Modifier.asteriskNavigationSelection(selected: Boolean): Modifier {
             color = color.value.copy(alpha = color.value.alpha * alpha),
             topLeft = Offset((size.width - width) / 2f, (size.height - height) / 2f),
             size = Size(width, height),
-            cornerRadius = CornerRadius(height / 2f),
+            cornerRadius = CornerRadius(
+                cornerRadius?.toPx()?.times(indicatorScale) ?: (height / 2f)
+            ),
         )
     }
 }

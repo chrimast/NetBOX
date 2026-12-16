@@ -5,6 +5,10 @@ package features.monitoring.network
 
 import engine.network.withProxyAuthenticator
 import engine.network.ProxyCredentials
+import engine.network.isIpv4Address
+import engine.network.isIpv6Address
+import engine.proxy.LocalProxyLoopbackAddress
+import engine.proxy.LocalProxyRuntime
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.LinkProperties
@@ -16,17 +20,20 @@ import system.AndroidNetworks
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.URI
 import java.util.concurrent.atomic.AtomicReference
@@ -37,9 +44,34 @@ import kotlin.time.Duration.Companion.milliseconds
 internal class AndroidNetworkMonitor(context: Context) {
     private val connectivityManager = context.applicationContext.getSystemService(ConnectivityManager::class.java)
     private val networks = AndroidNetworks.get(context)
+    private val entryProbeClient = PublicNetworkProbeClient(proxyProvider = ::resolveEntryProbeProxy)
 
     fun snapshot(): LocalNetworkSnapshot {
         return connectivityManager.readLocalNetworkSnapshot(networks.snapshot())
+    }
+
+    suspend fun probeProxyEntry(hosts: List<String>, family: AddressFamily?): List<PublicAddressProbeResult> {
+        val addresses = withContext(Dispatchers.IO) {
+            val underlying = networks.snapshot().firstOrNull { network ->
+                connectivityManager.getNetworkCapabilities(network)?.let { capabilities ->
+                    capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                        !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                } == true
+            }
+            hosts.flatMap { host ->
+                val name = host.trim().removeSurrounding("[", "]")
+                if (name.isEmpty()) return@flatMap emptyList()
+                runCatching {
+                    if (isIpv4Address(name) || isIpv6Address(name)) listOf(InetAddress.getByName(name))
+                    else (underlying?.getAllByName(name) ?: InetAddress.getAllByName(name)).toList()
+                }.getOrDefault(emptyList())
+            }.distinct().filter { address ->
+                family == null || (address is Inet4Address) == (family == AddressFamily.Ipv4)
+            }
+        }
+        return coroutineScope {
+            addresses.map { address -> async { entryProbeClient.lookupOwnership(address) } }.awaitAll()
+        }
     }
 
     fun snapshots(): Flow<LocalNetworkSnapshot> = callbackFlow {
@@ -79,9 +111,21 @@ internal class AndroidNetworkMonitor(context: Context) {
             .onFailure { close(it) }
         publish()
         awaitClose {
-            runCatching { connectivityManager.unregisterNetworkCallback(callback) }
+            val _ = runCatching { connectivityManager.unregisterNetworkCallback(callback) }
         }
     }.conflate()
+}
+
+private fun resolveEntryProbeProxy(): PublicProbeProxy {
+    val options = LocalProxyRuntime.current() ?: return PublicProbeProxy(proxy = Proxy.NO_PROXY)
+    val host = LocalProxyLoopbackAddress
+    return PublicProbeProxy(
+        proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress(host, options.port)),
+        host = host,
+        port = options.port,
+        username = options.username,
+        password = options.password,
+    )
 }
 
 internal data class PublicProbeProxy(
@@ -97,6 +141,33 @@ internal class PublicNetworkProbeClient(
     private val endpoints: List<PublicProbeEndpoint> = DefaultPublicProbeEndpoints,
     private val proxyProvider: (() -> PublicProbeProxy?)? = null,
 ) {
+    suspend fun lookupOwnership(address: InetAddress): PublicAddressProbeResult {
+        val ip = address.hostAddress.orEmpty().substringBefore('%')
+        val result = PublicAddressProbeResult(address = ip)
+        if (address.isAnyLocalAddress || address.isLoopbackAddress || address.isLinkLocalAddress ||
+            address.isSiteLocalAddress || address.isMulticastAddress ||
+            (address is Inet6Address && (address.address[0].toInt() and 0xfe) == 0xfc)
+        ) return result
+
+        val endpoint = PublicProbeEndpoint(
+            family = if (address is Inet4Address) AddressFamily.Ipv4 else AddressFamily.Ipv6,
+            url = "https://get.geojs.io/v1/ip/geo/$ip.json",
+            host = "get.geojs.io",
+        )
+        val attempt = probeOne(endpoint)
+        return when (attempt) {
+            is PublicProbeAttempt.Success -> {
+                if (InetAddress.getByName(attempt.address) != address) {
+                    return result.copy(error = PublicProbeError.InvalidResponse)
+                }
+                attempt.toResult()
+            }
+            is PublicProbeAttempt.Failure -> result.copy(
+                error = if (attempt.error == PublicProbeError.Unavailable) PublicProbeError.InvalidResponse else attempt.error,
+            )
+        }
+    }
+
     suspend fun probe(): PublicProbeBatch = coroutineScope {
         val ipv4Endpoint = endpoints.first { it.family == AddressFamily.Ipv4 && it.target == ProbeTarget.General }
         val ipv6Endpoint = endpoints.first { it.family == AddressFamily.Ipv6 && it.target == ProbeTarget.General }
@@ -134,7 +205,6 @@ internal class PublicNetworkProbeClient(
             PublicProbeAttempt.Failure(
                 error = PublicProbeError.Timeout,
                 message = "Timed out",
-                endpointHost = endpoint.host,
             )
         }
     }
@@ -174,7 +244,6 @@ internal class PublicNetworkProbeClient(
                             return@runCatching PublicProbeAttempt.Failure(
                                 PublicProbeError.Network,
                                 "Cancelled",
-                                endpoint.host,
                             )
                         }
                         try {
@@ -189,13 +258,12 @@ internal class PublicNetworkProbeClient(
                                     PublicProbeAttempt.Success(
                                         address = parsed.address,
                                         durationMillis = SystemClock.elapsedRealtime() - startedAt,
-                                        endpointHost = endpoint.host,
-                                        target = endpoint.target,
                                         country = parsed.country,
                                         countryCode = parsed.countryCode,
                                         region = parsed.region,
                                         city = parsed.city,
                                         isp = parsed.isp,
+                                        asn = parsed.asn,
                                         colo = parsed.colo,
                                         warp = parsed.warp,
                                     )
@@ -205,7 +273,6 @@ internal class PublicNetworkProbeClient(
                                     PublicProbeAttempt.Failure(
                                         PublicProbeError.Unavailable,
                                         "",
-                                        endpoint.host,
                                     )
                                 }
 
@@ -213,7 +280,6 @@ internal class PublicNetworkProbeClient(
                                     PublicProbeAttempt.Failure(
                                         PublicProbeError.InvalidResponse,
                                         "Invalid ${endpoint.family.name.uppercase()} address",
-                                        endpoint.host,
                                     )
                                 }
                             }
@@ -226,7 +292,6 @@ internal class PublicNetworkProbeClient(
                     PublicProbeAttempt.Failure(
                         error = PublicProbeError.Network,
                         message = error.message?.take(160).orEmpty().ifBlank { "Request failed" },
-                        endpointHost = endpoint.host,
                     )
                 }
                 if (continuation.isActive) continuation.resume(attempt)

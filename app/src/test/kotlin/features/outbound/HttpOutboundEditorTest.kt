@@ -1,5 +1,7 @@
 package features.outbound
 
+import features.outbound.editor.OutboundEditorDocument
+import features.outbound.editor.OutboundEditorRegistry
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject

@@ -12,40 +12,42 @@ import features.resources.runtime.AndroidResourceFileDownloadCancellation
 import android.app.Application
 import features.home.HomeServiceOperationState
 import app.effects.AppActivityForegroundTracker
+import app.effects.observeRootProxyStatus
 import app.effects.SingBoxRuntimeLifecycleCoordinator
 import app.modes.RunModeVpnService
 import features.boot.BootAutoConnect
-import features.quicksettings.quickSettingsTileState
-import features.quicksettings.refreshQuickSettingsTileUnlessShowing
 import data.AndroidAppStateStore
 import data.AppSettingsPreferences
 import engine.singbox.config.validateSingBoxRuntimeConfiguration
-import features.outbound.parseOutboundImportContent
-import features.outbound.singBoxOutboundConfigFormatter
-import features.outbound.AndroidOutboundPinger
-import features.outbound.OutboundListProjectionCache
-import features.outbound.OutboundCommandResult
-import features.outbound.OutboundPingRuntimeRepository
-import features.outbound.OutboundRepository
-import features.outbound.OutboundStateGateway
+import features.outbound.usecase.parseOutboundImportContent
+import features.outbound.usecase.importer.singBoxOutboundConfigFormatter
+import features.outbound.runtime.AndroidOutboundPinger
+import features.outbound.list.OutboundListProjectionCache
+import features.outbound.usecase.OutboundCommandResult
+import features.outbound.runtime.OutboundPingRuntimeRepository
+import features.outbound.usecase.OutboundRepository
+import features.outbound.usecase.OutboundStateGateway
 import features.logs.AndroidAppLogger
+import features.monitoring.MonitoringRepository
+import features.monitoring.overlay.ConnectionMonitorOverlay
 import features.logs.AndroidCoreLogRepository
 import features.logs.AndroidAsteriskdLogRepository
 import features.logs.AndroidLogcatRepository
 import features.subscription.runtime.AndroidSubscriptionPreparer
 import features.subscription.runtime.AndroidSubscriptionScheduleGateway
-import features.subscription.runtime.OutboundSubscriptionScheduler
+import features.subscription.runtime.SubscriptionScheduler
 import features.subscription.usecase.toSubscriptionFetchOptions
 import features.subscription.usecase.OutboundSubscriptionUpdater
 import features.subscription.usecase.SubscriptionStateGateway
 import features.subscription.usecase.prepareSubscription
-import features.subscription.usecase.SubscriptionInstallConfig
+import features.subscription.usecase.SubscriptionInstallConfigUseCase
 import coil3.ImageLoader
 import coil3.PlatformContext
 import coil3.SingletonImageLoader
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -73,6 +75,14 @@ class AsteriskApplication : Application(), SingletonImageLoader.Factory {
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     internal val homeServiceOperationState = HomeServiceOperationState()
     internal val singBoxRuntime: SingBoxRuntimeRepository by lazy { SingBoxRuntimeRepository(appScope, this) }
+    internal val monitoring: MonitoringRepository by lazy {
+        MonitoringRepository(appScope, this, AndroidRootShellGateway(), stateStore, singBoxRuntime)
+    }
+    internal val connectionMonitorOverlay: ConnectionMonitorOverlay by lazy {
+        ConnectionMonitorOverlay(this, appScope, monitoring, stateStore.state) { active, connectionsVisible ->
+            foregroundTracker.setOverlayObservation(active, connectionsVisible)
+        }
+    }
     internal val singBoxRuntimeLifecycle: SingBoxRuntimeLifecycleCoordinator by lazy {
         SingBoxRuntimeLifecycleCoordinator(appScope, singBoxRuntime)
     }
@@ -98,7 +108,7 @@ class AsteriskApplication : Application(), SingletonImageLoader.Factory {
         )
     }
     internal val subscriptionInstallConfig by lazy {
-        SubscriptionInstallConfig(
+        SubscriptionInstallConfigUseCase(
             currentState = { stateStore.state.value },
             repository = outboundRepository,
             updater = outboundSubscriptionUpdater,
@@ -136,8 +146,8 @@ class AsteriskApplication : Application(), SingletonImageLoader.Factory {
                 .getOrCreateSubscriptionHwid(),
         )
     }
-    private val outboundSubscriptionScheduler: OutboundSubscriptionScheduler by lazy {
-        OutboundSubscriptionScheduler(
+    private val outboundSubscriptionScheduler: SubscriptionScheduler by lazy {
+        SubscriptionScheduler(
             AndroidSubscriptionScheduleGateway(applicationContext),
         )
     }
@@ -243,7 +253,10 @@ class AsteriskApplication : Application(), SingletonImageLoader.Factory {
             updatesBusy = resourceFileUpdateCoordinator.state.map { state -> state.isBusy },
             apply = ::applyConfigurationToRunningCore,
             reportFailure = { error ->
-                AndroidAppLogger.error(RunningConfigurationLogTag, "Automatic configuration apply failed", error)
+                AndroidAppLogger.error(
+                    RunningConfigurationLogTag,
+                    "Automatic configuration apply failed type=${error.javaClass.simpleName}",
+                )
             },
         )
     }
@@ -288,9 +301,10 @@ class AsteriskApplication : Application(), SingletonImageLoader.Factory {
                     useCase.isRunning(snapshot)?.let { running ->
                         stateStore.update { state -> state.copy(proxyRunning = running) }
                     }
-                    AndroidToastTipNotifier(applicationContext).showError(
+                    AndroidToastTipNotifier(applicationContext).showStartFailure(
                         result.error,
-                        getString(R.string.proxy_service_auto_apply_failed),
+                        snapshot.runMode,
+                        R.string.proxy_service_auto_apply_failed,
                     )
                 }
             }
@@ -326,21 +340,6 @@ class AsteriskApplication : Application(), SingletonImageLoader.Factory {
         appScope.launch(Dispatchers.IO) { VpnSession.watch(applicationContext) }
     }
 
-    /**
-     * Asks SystemUI to rebind the quick settings tile whenever a state source in this process
-     * changes it; the first collection is the refresh at process start. The language is included
-     * because opening the panel no longer refreshes an active tile. A `proxyRunning` the tile
-     * writes back itself is skipped, since the tile shows it without reading the status again.
-     */
-    private fun refreshQuickSettingsTileOnProxyStateChange() {
-        appScope.launch {
-            stateStore.state
-                .map { state -> state.quickSettingsTileState() }
-                .distinctUntilChanged()
-                .collect { tileState -> refreshQuickSettingsTileUnlessShowing(applicationContext, tileState) }
-        }
-    }
-
     override fun onCreate() {
         super.onCreate()
         // The `:service` process only executes: the VPN Service with its core and the traffic
@@ -359,7 +358,6 @@ class AsteriskApplication : Application(), SingletonImageLoader.Factory {
                 if (result is ResourceFileUpdateResult.Success) runningConfigurationApplier.request()
             }
         }
-        refreshQuickSettingsTileOnProxyStateChange()
         appScope.launch {
             val scheduler = ResourceAutoUpdateScheduler(applicationContext)
             stateStore.state
@@ -373,6 +371,11 @@ class AsteriskApplication : Application(), SingletonImageLoader.Factory {
         AndroidAsteriskdLogRepository.initialize(applicationContext)
         foregroundTracker = AppActivityForegroundTracker(singBoxRuntimeLifecycle)
         registerActivityLifecycleCallbacks(foregroundTracker)
+        appScope.launch {
+            foregroundTracker.statusWatchRequired.collectLatest { required ->
+                if (required) observeRootProxyStatus(stateStore, proxyEngine, stateStore::update)
+            }
+        }
         appScope.launch {
             stateStore.state
                 .map { state ->

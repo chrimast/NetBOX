@@ -4,19 +4,10 @@
 package features.monitoring
 
 import engine.singbox.runtime.SingBoxConnection
-import engine.singbox.config.APP_DIRECT_OUTBOUND
+import engine.singbox.runtime.ConnectionRouteKind
+import engine.singbox.runtime.connectionCounts
+import engine.singbox.runtime.resolvedConnectionRoute
 import java.util.Locale
-
-internal enum class ConnectionRouteFilter {
-    All,
-    Proxy,
-    Direct,
-}
-
-internal enum class ConnectionRouteKind {
-    Proxy,
-    Direct,
-}
 
 internal enum class ConnectionSort {
     StartedAt,
@@ -37,8 +28,11 @@ internal fun discardDisplayedConnection(
     val remaining = summary.snapshot.connections.filterNot { connection -> connection.id == connectionId }
     val removedCount = summary.snapshot.connections.size - remaining.size
     if (removedCount == 0) return summary
+    val counts = remaining.connectionCounts()
     return summary.copy(
         activeCount = summary.activeCount?.let { count -> (count - removedCount).coerceAtLeast(0) },
+        directCount = counts.directCount,
+        proxyCount = counts.proxyCount,
         snapshot = summary.snapshot.copy(connections = remaining),
     )
 }
@@ -47,24 +41,21 @@ internal fun clearDisplayedConnections(
     summary: MonitoringConnectionsSummary,
 ): MonitoringConnectionsSummary = summary.copy(
     activeCount = 0,
+    directCount = 0,
+    proxyCount = 0,
     snapshot = summary.snapshot.copy(connections = emptyList()),
 )
 
 internal fun reduceConnections(
     connections: List<SingBoxConnection>,
     query: String = "",
-    route: ConnectionRouteFilter = ConnectionRouteFilter.All,
+    route: ConnectionRouteKind? = null,
     sort: ConnectionSort = ConnectionSort.Traffic,
     descending: Boolean = true,
 ): List<SingBoxConnection> {
     val normalizedQuery = query.trim().lowercase(Locale.ROOT)
     val filtered = connections.filter { connection ->
-        val resolvedRoute = connection.resolvedConnectionRoute()
-        val matchesRoute = when (route) {
-            ConnectionRouteFilter.All -> true
-            ConnectionRouteFilter.Proxy -> resolvedRoute == ConnectionRouteKind.Proxy
-            ConnectionRouteFilter.Direct -> resolvedRoute == ConnectionRouteKind.Direct
-        }
+        val matchesRoute = route == null || connection.resolvedConnectionRoute() == route
         val matchesQuery = normalizedQuery.isEmpty() || connection.searchableText().contains(normalizedQuery)
         matchesRoute && matchesQuery
     }
@@ -128,24 +119,17 @@ private fun SingBoxConnection.totalBytes(): Long {
     return if (Long.MAX_VALUE - upload < download) Long.MAX_VALUE else upload + download
 }
 
-internal fun SingBoxConnection.resolvedConnectionRoute(): ConnectionRouteKind? = when {
-    outbound == APP_DIRECT_OUTBOUND -> ConnectionRouteKind.Direct
-    outbound.isNotBlank() -> ConnectionRouteKind.Proxy
-    else -> null
-}
+private fun SingBoxConnection.sortableRateOrTraffic(): Long = totalRate() ?: totalBytes()
 
-private fun SingBoxConnection.sortableRateOrTraffic(): Long {
+internal fun SingBoxConnection.totalRate(): Long? {
     val upload = uploadBytesPerSecond
     val download = downloadBytesPerSecond
-    return if (upload != null || download != null) {
-        saturatedConnectionAdd(upload ?: 0L, download ?: 0L)
-    } else {
-        totalBytes()
-    }
+    if (upload == null && download == null) return null
+    return saturatedConnectionAdd(upload ?: 0L, download ?: 0L)
 }
 
 private fun bytesPerSecond(previous: Long, current: Long, elapsedMillis: Long): Long? {
-    if (previous < 0L || current < previous || elapsedMillis <= 0L) return null
+    if (previous !in 0L..current || elapsedMillis <= 0L) return null
     return ((current - previous).toDouble() * 1_000.0 / elapsedMillis.toDouble())
         .coerceIn(0.0, Long.MAX_VALUE.toDouble())
         .toLong()

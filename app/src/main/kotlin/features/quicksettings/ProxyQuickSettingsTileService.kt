@@ -12,89 +12,118 @@ import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import android.widget.Toast
+import androidx.annotation.RequiresApi
 import app.AppState
 import app.AsteriskApplication
 import app.MainActivity
 import app.R
 import app.modes.RunModeVpnService
+import app.modes.SingBoxModeDirect
 import data.AndroidAppStateStore
 import engine.proxy.ProxyServiceResult
 import engine.proxy.ProxyServiceUseCase
+import engine.singbox.config.APP_DIRECT_OUTBOUND
+import engine.singbox.config.APP_GLOBAL_SELECTOR
+import engine.vpn.VpnSession
 import features.logs.AndroidAppLogger
-import features.logs.FailureLogContext
-import features.logs.reportFailure
 import features.settings.locale.localizedFromSavedLanguage
+import features.singbox.activeSingBoxNodeTag
+import features.singbox.managedOutboundAlias
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
-import ui.feedback.rootOperationTipMessageOrNull
+import kotlinx.coroutines.withContext
+import ui.feedback.proxyToggleFailureMessage
 import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.cancellation.CancellationException
-import kotlin.time.Duration.Companion.milliseconds
 
 class ProxyQuickSettingsTileService : TileService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var listeningJob: Job? = null
+    private var refreshJob: Job? = null
+    private var subtitleJob: Job? = null
     private val stateStore by lazy { AndroidAppStateStore.get(applicationContext) }
     private val proxyEngine by lazy { (application as AsteriskApplication).proxyEngine }
-    private val proxyServiceUseCase by lazy {
-        ProxyServiceUseCase(
-            proxyEngine = proxyEngine,
-            requestVpnPermission = { intent ->
-                launchActivityAndCollapse(intent)
-                false
-            },
-        )
-    }
+    private val singBoxRuntime by lazy { (application as AsteriskApplication).singBoxRuntime }
 
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(newBase.localizedFromSavedLanguage())
     }
 
-    override fun onTileAdded() {
-        super.onTileAdded()
-        activeService = WeakReference(this)
-        refreshTile()
-    }
-
     override fun onStartListening() {
         super.onStartListening()
         activeService = WeakReference(this)
-        refreshTile()
+        // A normal tile is bound whenever the panel opens, including after process death.
+        // Keep it unavailable until its first live status has replaced SystemUI's cached state.
+        if (operationInProgress.get()) {
+            showProcessing()
+        } else {
+            updateTile(running = null)
+        }
+        listeningJob?.cancel()
+        listeningJob = serviceScope.launch {
+            // A surviving VPN may end before the app has ever shown it as running.
+            launch {
+                VpnSession.ended.collect {
+                    if (stateStore.state.value.runMode == RunModeVpnService) refreshTile()
+                }
+            }
+            val runtime = singBoxRuntime.state.distinctUntilChanged { old, new ->
+                old.running == new.running && old.proxies === new.proxies
+            }
+            combine(stateStore.state, runtime) { state, runtimeState -> state.quickSettingsTileState(runtimeState) }
+                .distinctUntilChanged()
+                .collect { refreshTile() }
+        }
     }
 
     override fun onStopListening() {
         clearActiveService()
+        listeningJob?.cancel()
+        listeningJob = null
+        refreshJob?.cancel()
+        refreshJob = null
+        subtitleJob?.cancel()
+        subtitleJob = null
         super.onStopListening()
     }
 
     override fun onClick() {
         super.onClick()
-        activeService = WeakReference(this)
+        // Capture what the user saw before any asynchronous status refresh can change it.
+        val shouldRun = when (qsTile?.state) {
+            Tile.STATE_ACTIVE -> false
+            Tile.STATE_INACTIVE -> true
+            else -> return
+        }
+        val runMode = stateStore.state.value.runMode
         if (!operationInProgress.compareAndSet(false, true)) return
         operationSequence.incrementAndGet()
+        refreshJob?.cancel()
+        subtitleJob?.cancel()
 
-        val appContext = applicationContext
-        operationScope.launch {
-            updateTile(processing = true)
-            var finalRunning: Boolean? = null
+        if (runMode != RunModeVpnService) {
             try {
-                finalRunning = toggleProxy()
-            } catch (error: Throwable) {
-                if (error is CancellationException) throw error
-                reportFailure(
-                    context = FailureLogContext(operation = "quick_settings_toggle"),
-                    error = error,
-                )
-                showToast(error.quickSettingsErrorMessage())
-            } finally {
-                operationInProgress.set(false)
-                refreshTileAfterToggle(appContext, finalRunning)
+                RootQuickSettingsOperationService.start(this, runMode, shouldRun)
+            } catch (error: Exception) {
+                try {
+                    reportToggleFailure(this, error, runMode, shouldRun)
+                } finally {
+                    finishToggle()
+                }
             }
+            return
+        }
+
+        operationScope.launch {
+            runToggle(this@ProxyQuickSettingsTileService, runMode, shouldRun, ::launchActivityAndCollapse)
         }
     }
 
@@ -110,111 +139,104 @@ class ProxyQuickSettingsTileService : TileService() {
         }
     }
 
-    private fun refreshTile() {
-        serviceScope.launch { refreshTileState() }
+    private fun refreshTile(): Job {
+        refreshJob?.cancel()
+        return serviceScope.launch { refreshTileState() }.also { refreshJob = it }
     }
 
     private suspend fun refreshTileState() {
         val sequence = operationSequence.get()
-        if (operationInProgress.get()) {
-            updateTile(processing = true)
-            return
-        }
-        val running = syncProxyRunningState()
+        if (operationInProgress.get()) return
+        val running = readProxyRunningState()
         // A toggle that began while the status was read owns the tile; the status is stale.
-        if (operationInProgress.get()) {
-            updateTile(processing = true)
-            return
-        }
+        if (operationInProgress.get()) return
         if (operationSequence.get() != sequence) return
+        if (running != true) subtitleJob?.cancel()
         updateTile(running = running)
+        if (running == true) refreshRunningSubtitleIfNeeded()
     }
 
-    private suspend fun toggleProxy(): Boolean {
-        val running = syncProxyRunningState()
-        val state = stateStore.state.value.copy(proxyRunning = running)
-        if (!running && state.requiresVpnPermission()) {
-            showToast(getString(R.string.quick_settings_tile_vpn_permission_required))
-            launchActivityAndCollapse(VpnService.prepare(this))
-            updateShownState { currentState -> currentState.copy(proxyRunning = false) }
-            return false
-        }
-
-        when (val result = proxyServiceUseCase.toggle(state)) {
-            is ProxyServiceResult.Success -> {
-                updateShownState { currentState ->
-                    currentState.copy(
-                        proxyRunning = result.proxyRunning,
-                        localProxyPort = result.appState?.localProxyPort ?: currentState.localProxyPort,
-                        singBoxControlPort = result.appState?.singBoxControlPort ?: currentState.singBoxControlPort,
-                    )
-                }
-                showToast(
-                    if (result.proxyRunning) {
-                        getString(R.string.proxy_service_started)
-                    } else {
-                        getString(R.string.proxy_service_stopped)
-                    },
-                )
-                return result.proxyRunning
-            }
-
-            is ProxyServiceResult.Failed -> {
-                showToast(result.error.quickSettingsErrorMessage())
-                return stateStore.state.value.proxyRunning
-            }
-        }
+    private fun refreshRunningSubtitleIfNeeded(): Job? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        subtitleJob?.takeIf(Job::isActive)?.let { return it }
+        return serviceScope.launch { refreshRunningSubtitle() }.also { subtitleJob = it }
     }
 
-    private fun Throwable.quickSettingsErrorMessage(): String {
-        return rootOperationTipMessageOrNull { owner ->
-            getString(R.string.root_foreign_owner_conflict, owner)
-        } ?: message ?: getString(R.string.quick_settings_tile_toggle_failed)
-    }
-
-    private suspend fun syncProxyRunningState(): Boolean {
-        val currentState = stateStore.state.value
-        val running = runCatching { proxyEngine.status(currentState.runMode, currentState).running }
-            .onFailure { error ->
-                AndroidAppLogger.warn(LogTag, "Failed to read proxy status from quick settings tile", error)
-            }
-            .getOrElse { currentState.proxyRunning }
-        if (currentState.proxyRunning != running) {
-            updateShownState { state -> state.copy(proxyRunning = running) }
-        }
-        return running
-    }
-
-    /**
-     * Every store write of the tile is followed by the tile showing that state itself. Only a
-     * listening tile is known to be bound for that; otherwise the state observer refreshes it.
-     */
-    private fun updateShownState(transform: (AppState) -> AppState) {
-        if (activeService?.get() === this) {
-            markQuickSettingsTileShowing(transform(stateStore.state.value).quickSettingsTileState())
-        }
-        stateStore.update(transform)
-    }
-
-    private fun AppState.requiresVpnPermission(): Boolean {
-        return runMode == RunModeVpnService && VpnService.prepare(this@ProxyQuickSettingsTileService) != null
-    }
-
-    private fun updateTile(
-        running: Boolean = stateStore.state.value.proxyRunning,
-        processing: Boolean = false,
-    ) {
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private suspend fun refreshRunningSubtitle() {
+        val state = stateStore.state.value
+        if (state.singBoxMode == SingBoxModeDirect) return
+        val runtime = singBoxRuntime.state.value
+        if (runtime.running && activeSingBoxNodeTag(runtime.proxies) != null) return
+        val proxies = try {
+            singBoxRuntime.readRunningProxyGroups(state)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            null
+        } ?: return
+        val subtitle = outboundAlias(state, activeSingBoxNodeTag(proxies)) ?: return
         val tile = qsTile ?: return
-        tile.label = getString(R.string.quick_settings_tile_label)
-        tile.state = if (running) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+        if (tile.state == Tile.STATE_ACTIVE && tile.subtitle?.toString() != subtitle) {
+            tile.subtitle = subtitle
+            tile.updateTile()
+        }
+    }
+
+    private suspend fun readProxyRunningState(): Boolean? {
+        val runMode = stateStore.state.value.runMode
+        return try {
+            if (runMode == RunModeVpnService) {
+                withContext(Dispatchers.IO) { VpnSession.readRunning(applicationContext) }
+            } else {
+                proxyEngine.readRootStatus(runMode).running
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            AndroidAppLogger.warn(LogTag, "Failed to read proxy status from quick settings tile", error)
+            null
+        }
+    }
+
+    private fun showProcessing() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val tile = qsTile ?: return
+            tile.subtitle = getString(R.string.quick_settings_tile_processing)
+            tile.updateTile()
+        }
+    }
+
+    private fun updateTile(running: Boolean?) {
+        val tile = qsTile ?: return
+        tile.label = getString(R.string.app_name)
+        tile.state = when {
+            running == null -> Tile.STATE_UNAVAILABLE
+            running -> Tile.STATE_ACTIVE
+            else -> Tile.STATE_INACTIVE
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             tile.subtitle = when {
-                processing -> getString(R.string.quick_settings_tile_processing)
-                running -> getString(R.string.quick_settings_tile_running)
+                running == null -> null
+                running -> {
+                    val state = stateStore.state.value
+                    outboundAlias(state, quickSettingsActiveNodeTag(state, singBoxRuntime.state.value))
+                        ?: getString(R.string.quick_settings_tile_running)
+                }
                 else -> getString(R.string.quick_settings_tile_stopped)
             }
         }
         tile.updateTile()
+    }
+
+    /** Managed tags are internal (`outbound_7_...`); show the configured alias. */
+    private fun outboundAlias(state: AppState, tag: String?): String? {
+        return when (tag) {
+            APP_DIRECT_OUTBOUND -> getString(R.string.routing_direct)
+            APP_GLOBAL_SELECTOR -> getString(R.string.routing_global)
+            // Never surface an internal managed tag as the subtitle.
+            else -> managedOutboundAlias(state, tag)
+        }
     }
 
     @SuppressLint("StartActivityAndCollapseDeprecated")
@@ -236,11 +258,7 @@ class ProxyQuickSettingsTileService : TileService() {
         }
     }
 
-    private fun showToast(message: String) {
-        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
-    }
-
-    private companion object {
+    companion object {
         private const val LogTag = "ProxyQuickSettingsTile"
 
         private val operationScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -248,29 +266,104 @@ class ProxyQuickSettingsTileService : TileService() {
         private val operationSequence = AtomicLong(0)
         private var activeService: WeakReference<ProxyQuickSettingsTileService>? = null
 
-        private suspend fun ProxyQuickSettingsTileService.refreshTileAfterToggle(
+        internal suspend fun runToggle(
             context: Context,
-            finalRunning: Boolean?,
+            runMode: Int,
+            shouldRun: Boolean,
+            openVpnPermission: (Intent) -> Unit = {},
         ) {
-            val listeningService = activeService?.get()
-            runCatching {
-                val tileService = listeningService ?: this
-                if (finalRunning != null) {
-                    tileService.updateTile(running = finalRunning)
-                } else {
-                    tileService.refreshTileState()
-                }
-            }.onFailure { error ->
-                AndroidAppLogger.warn(LogTag, "Failed to refresh quick settings tile after proxy toggle", error)
-            }
+            var finalRunning: Boolean? = null
+            try {
+                val stateStore = AndroidAppStateStore.get(context.applicationContext)
+                val state = stateStore.state.value
+                if (state.runMode != runMode) return
 
-            // A listening tile is bound and has shown the result. A tile that stopped listening
-            // may be unbound and drop that update, so it is rebound to read the settled status.
-            if (listeningService != null) return
-            delay(TileRefreshSettleDelayMillis.milliseconds)
-            requestQuickSettingsTileRefresh(context)
+                activeService?.get()?.showProcessing()
+                finalRunning = context.setProxyRunning(stateStore, state, shouldRun, openVpnPermission)
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                reportToggleFailure(context, error, runMode, shouldRun)
+            } finally {
+                finishToggle(finalRunning)?.join()
+            }
         }
 
-        private const val TileRefreshSettleDelayMillis = 1_000L
+        internal fun finishToggle(running: Boolean? = null): Job? {
+            operationInProgress.set(false)
+            val service = activeService?.get() ?: return null
+            service.refreshJob?.cancel()
+            service.updateTile(running)
+            return when (running) {
+                null -> service.refreshTile()
+                true -> service.refreshRunningSubtitleIfNeeded()
+                false -> null
+            }
+        }
+
+        private suspend fun Context.setProxyRunning(
+            stateStore: AndroidAppStateStore,
+            state: AppState,
+            shouldRun: Boolean,
+            openVpnPermission: (Intent) -> Unit,
+        ): Boolean? {
+            if (shouldRun && state.runMode == RunModeVpnService) {
+                VpnService.prepare(this)?.let { intent ->
+                    showToast(getString(R.string.quick_settings_tile_vpn_permission_required))
+                    openVpnPermission(intent)
+                    stateStore.update { currentState -> currentState.copy(proxyRunning = false) }
+                    return null
+                }
+            }
+
+            val proxyServiceUseCase = ProxyServiceUseCase(
+                proxyEngine = (applicationContext as AsteriskApplication).proxyEngine,
+                requestVpnPermission = { intent ->
+                    openVpnPermission(intent)
+                    false
+                },
+            )
+            val result = if (shouldRun) {
+                proxyServiceUseCase.start(state)
+            } else {
+                proxyServiceUseCase.stop(state.runMode)
+            }
+            return when (result) {
+                is ProxyServiceResult.Success -> {
+                    stateStore.update { currentState ->
+                        currentState.copy(
+                            proxyRunning = result.proxyRunning,
+                            localProxyPort = result.appState?.localProxyPort ?: currentState.localProxyPort,
+                            singBoxControlPort = result.appState?.singBoxControlPort ?: currentState.singBoxControlPort,
+                        )
+                    }
+                    showToast(
+                        if (result.proxyRunning) {
+                            getString(R.string.proxy_service_started)
+                        } else {
+                            getString(R.string.proxy_service_stopped)
+                        },
+                    )
+                    result.proxyRunning.takeIf { stateStore.state.value.runMode == state.runMode }
+                }
+
+                is ProxyServiceResult.Failed -> {
+                    showToast(proxyToggleFailureMessage(result.error, state.runMode, shouldRun))
+                    null
+                }
+            }
+        }
+
+        internal fun reportToggleFailure(context: Context, error: Exception, runMode: Int, shouldRun: Boolean) {
+            context.showToast(context.proxyToggleFailureMessage(error, runMode, shouldRun))
+        }
+
+        private fun Context.showToast(message: String) {
+            Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+        }
+
+        /** Runtime broadcasts only refresh a bound tile; the next panel opening reads the rest. */
+        internal fun refreshIfListening() {
+            activeService?.get()?.refreshTile()
+        }
     }
 }

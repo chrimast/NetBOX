@@ -8,7 +8,6 @@ import engine.singbox.runtime.SingBoxTrafficSample
 import engine.singbox.runtime.SingBoxTrafficState
 import engine.singbox.runtime.TrafficHistoryCapacity
 import features.monitoring.MonitoringState
-import ui.theme.FocusTone
 import utils.toReadableBytes
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -18,12 +17,6 @@ internal enum class HomeServiceStatus {
     Enabled,
     Disabled,
     Error,
-}
-
-internal fun homeFocusTone(status: HomeServiceStatus): FocusTone = when (status) {
-    HomeServiceStatus.Enabled -> FocusTone.Primary
-    HomeServiceStatus.Disabled -> FocusTone.Inactive
-    HomeServiceStatus.Error -> FocusTone.Error
 }
 
 internal enum class HomeNetworkRowKind {
@@ -73,7 +66,8 @@ internal data class HomeMonitoringOverviewState(
     val serviceRunning: Boolean,
     val resourceCpuPercent: Double?,
     val resourceMemoryBytes: Long?,
-    val activeConnectionCount: Int?,
+    val directConnectionCount: Int?,
+    val proxyConnectionCount: Int?,
     val todayTrafficBytes: Long,
     val networkRows: List<HomeNetworkRow>,
 )
@@ -136,7 +130,8 @@ internal fun buildHomeMonitoringOverviewState(
     serviceRunning = monitoringState.serviceRunning,
     resourceCpuPercent = monitoringState.resource.cpuPercent,
     resourceMemoryBytes = monitoringState.resource.memoryBytes,
-    activeConnectionCount = monitoringState.connections.activeCount,
+    directConnectionCount = monitoringState.connections.directCount,
+    proxyConnectionCount = monitoringState.connections.proxyCount,
     todayTrafficBytes = monitoringState.traffic.today.total,
     networkRows = listOf(
         HomeNetworkRow(HomeNetworkRowKind.Ipv4, monitoringState.network.local.ipv4Addresses.firstOrNull()),

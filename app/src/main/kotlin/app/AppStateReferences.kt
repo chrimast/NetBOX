@@ -16,6 +16,7 @@ import app.modes.RunModeVpnService
 import engine.network.isIpAddress
 import engine.singbox.config.SingBoxJson
 import engine.singbox.config.inheritedGroupDetour
+import engine.singbox.config.groupLandingTargets
 import engine.singbox.config.APP_DIRECT_OUTBOUND
 import engine.singbox.config.APP_GLOBAL_SELECTOR
 import engine.singbox.config.APP_LOCAL_INBOUND
@@ -29,6 +30,8 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import features.dns.disableUnavailableDnsConfigurationReferences
 import features.dns.ManagedFakeIpDnsTag
+import features.selector.SelectorTargetSearchCandidate
+import features.selector.filterSelectorTargets
 
 internal enum class ManagedOutboundChoiceKind {
     Group,
@@ -58,6 +61,7 @@ internal fun AppState.managedReferenceRemarks(): Map<String, String> = buildMap 
     }
     outbounds.forEach { outbound ->
         putVisibleRemarks(outbound.tag, outbound.remarks)
+        putVisibleRemarks(managedOutboundGroupLandingTag(outbound.id), outbound.remarks)
     }
     selectors.forEach { selector ->
         putVisibleRemarks(selector.tag, selector.remarks)
@@ -111,6 +115,38 @@ internal fun selectableManagedOutbounds(
     includeGlobalSelector = includeGlobalSelector,
 )
 
+internal fun AppState.selectorRegexMemberTags(selector: SingBoxSelectorState): List<String> {
+    if (selector.nodeNameRegex.isBlank()) return emptyList()
+    val original = selectors.firstOrNull { it.id == selector.id }
+    val draft = if (original == null) {
+        selector.copy(id = nextAvailableSelectorId())
+    } else {
+        // Existing references still use the saved selector tag while the draft is open.
+        selector.copy(remarks = original.remarks)
+    }
+    val state = if (original == draft) this else copy(
+        selectors = selectors.filterNot { it.id == draft.id } + draft,
+    )
+    return ManagedOutboundReferenceIndex(state).regexMembers(draft.tag)
+}
+
+internal fun AppState.withResolvedSelectorRegexMembers(): AppState {
+    if (selectors.none { it.nodeNameRegex.isNotBlank() }) return this
+    val index = ManagedOutboundReferenceIndex(this)
+    val unavailable = mutableSetOf<String>()
+    val resolved = selectors.map { selector ->
+        if (selector.nodeNameRegex.isBlank()) {
+            selector
+        } else {
+            val members = index.regexMembers(selector.tag)
+            if (members.isEmpty()) unavailable += selector.tag
+            selector.copy(outbounds = members, nodeNameRegex = "", matchOutboundGroupIds = null)
+        }
+    }
+    // Remove unavailable references only from the generated configuration.
+    return copy(selectors = resolved).withRemovedManagedOutboundTags(unavailable)
+}
+
 internal fun selectableDetourOutbounds(
     state: AppState,
     excludedTag: String,
@@ -163,15 +199,27 @@ internal fun selectableGroupDetourOutbounds(
     }
 }
 
+internal fun selectableGroupLandingOutbounds(state: AppState, groupId: Int? = null): List<ManagedOutboundChoice> {
+    val resolved = state.withResolvedSelectorRegexMembers()
+    return ManagedOutboundReferenceIndex(resolved).groupLandingChoices(resolved, groupId)
+}
+
 internal fun AppState.withCanonicalManagedTagReferences(): AppState {
     val tagsByIdentity = currentManagedTagsByIdentity()
     val resolve: (String) -> String = { value ->
-        managedTagIdentityOrNull(value)
-            ?.let(tagsByIdentity::get)
-            ?: value
+        val identity = managedTagIdentityOrNull(value)
+        val landingSource = identity?.takeIf { it.kind == ManagedTagKind.OUTBOUND_GROUP_LANDING }
+            ?.key?.let(::managedTagIdentityOrNull)?.let(tagsByIdentity::get)
+        if (landingSource != null && identity.id != null) {
+            managedOutboundGroupLandingMemberTag(identity.id, landingSource)
+        } else {
+            identity?.let(tagsByIdentity::get) ?: value
+        }
     }
     val canonical = copy(
-        outboundGroups = outboundGroups.map { group -> group.copy(detour = resolve(group.detour)) },
+        outboundGroups = outboundGroups.map { group ->
+            group.copy(detour = resolve(group.detour), landing = resolve(group.landing))
+        },
         outbounds = outbounds.map { outbound ->
             outbound.withCanonicalManagedReferences(resolve)
         },
@@ -185,7 +233,7 @@ internal fun AppState.withCanonicalManagedTagReferences(): AppState {
             )
         },
         selectorSelections = buildMap {
-            this@withCanonicalManagedTagReferences.selectorSelections.forEach { (selector, target) ->
+            this@withCanonicalManagedTagReferences.selectorSelections.forEach { [selector, target] ->
                 put(resolve(selector), resolve(target))
             }
         },
@@ -216,7 +264,9 @@ internal fun AppState.withReplacedManagedTag(
         if (value == previousTag) replacementTag else value
     }
     val replaced = copy(
-        outboundGroups = outboundGroups.map { group -> group.copy(detour = resolve(group.detour)) },
+        outboundGroups = outboundGroups.map { group ->
+            group.copy(detour = resolve(group.detour), landing = resolve(group.landing))
+        },
         outbounds = outbounds.map { outbound -> outbound.withCanonicalManagedReferences(resolve) },
         endpoints = endpoints.map { endpoint -> endpoint.withCanonicalManagedReferences(resolve) },
         selectors = selectors.map { selector ->
@@ -465,6 +515,36 @@ internal fun AppState.managedRuleSetChoices(
             }
     }
     return custom
+}
+
+internal fun AppState.customResourceReferenceCounts(): Map<Int, Int> = buildMap {
+    fun countReferences(ids: Sequence<Int>) {
+        ids.distinct().forEach { id -> put(id, getOrDefault(id, 0) + 1) }
+    }
+
+    fun countRuleSetReferences(tags: Sequence<String>) {
+        countReferences(tags.mapNotNull { tag ->
+            managedTagIdentityOrNull(tag)?.takeIf { it.kind == ManagedTagKind.CUSTOM_RULE_SET }?.id
+        })
+    }
+
+    fun countRouteRule(rule: SingBoxRouteRuleState) {
+        countRuleSetReferences(rule.ruleSet.asSequence())
+        rule.logicalRules.forEach(::countRouteRule)
+    }
+
+    fun countDnsRule(rule: SingBoxDnsRuleState) {
+        val tags = rule.matches.asSequence()
+            .filter { match -> match.field == SingBoxRuleSetField }
+            .flatMap { match -> match.values.asSequence() }
+        countRuleSetReferences(tags)
+        rule.logicalRules.forEach(::countDnsRule)
+    }
+
+    routeRules.forEach(::countRouteRule)
+    dnsRules.forEach(::countDnsRule)
+    dnsServers.forEach { server -> countReferences(server.hostsResourceIds.asSequence()) }
+    countRuleSetReferences(tunBypassRuleSetTags.asSequence())
 }
 
 internal fun AppState.withRemovedManagedResourceFiles(
@@ -810,9 +890,46 @@ private class ManagedOutboundReferenceIndex(state: AppState) {
                 }
                 .map(IndexedEndpoint::tag)
     }
-    private val reverseDependencies: Map<String, Set<String>> by lazy(LazyThreadSafetyMode.NONE) {
-        buildReverseDependencies()
+    private val referenceGraph by lazy(LazyThreadSafetyMode.NONE, ::buildReferenceGraph)
+
+    fun regexMembers(selectorTag: String): List<String> =
+        if (selectorsByTag[selectorTag]?.value?.nodeNameRegex.isNullOrBlank()) emptyList()
+        else referenceGraph.regexMembersByTag[selectorTag].orEmpty()
+
+    fun groupLandingChoices(state: AppState, groupId: Int?): List<ManagedOutboundChoice> {
+        val enabledOutbounds = outbounds.filter { outbound -> outbound.value.groupId in enabledGroupIds }
+        val sources = enabledOutbounds.mapNotNull { outbound ->
+            val json = outbound.json ?: return@mapNotNull null
+            outbound.tag to JsonObject(
+                json + mapOf("tag" to JsonPrimitive(outbound.tag), "type" to JsonPrimitive(outbound.value.type)),
+            )
+        }.toMap()
+        val eligible = state.groupLandingTargets(sources, groupId)
+        return (enabledOutbounds.map(::outboundChoice) + selectors.map(::selectorChoice))
+            .filter { it.tag in eligible }
+            .distinctBy(ManagedOutboundChoice::tag)
     }
+
+    private fun selectorChoice(selector: IndexedSelector): ManagedOutboundChoice = ManagedOutboundChoice(
+        tag = selector.tag,
+        label = selector.value.remarks,
+        kind = if (selector.value.type == SingBoxSelectorTypeUrlTest) {
+            ManagedOutboundChoiceKind.UrlTest
+        } else {
+            ManagedOutboundChoiceKind.Selector
+        },
+    )
+
+    private fun outboundChoice(outbound: IndexedOutbound): ManagedOutboundChoice = ManagedOutboundChoice(
+        tag = outbound.tag,
+        label = outbound.value.remarks.trim(),
+        kind = when (outbound.value.type) {
+            SingBoxSelectorTypeSelector -> ManagedOutboundChoiceKind.Selector
+            SingBoxSelectorTypeUrlTest -> ManagedOutboundChoiceKind.UrlTest
+            else -> ManagedOutboundChoiceKind.Outbound
+        },
+        groupName = enabledGroupsById[outbound.value.groupId]?.value?.name?.trim()?.takeIf(String::isNotEmpty),
+    )
 
     fun selectableChoices(
         excludedTag: String,
@@ -844,40 +961,17 @@ private class ManagedOutboundReferenceIndex(state: AppState) {
                 }
             }
             selectors
-                .filter { selector -> selector.value.outbounds.isNotEmpty() }
-                .forEach { selector ->
-                    add(
-                        ManagedOutboundChoice(
-                            tag = selector.tag,
-                            label = selector.value.remarks,
-                            kind = if (selector.value.type == SingBoxSelectorTypeUrlTest) {
-                                ManagedOutboundChoiceKind.UrlTest
-                            } else {
-                                ManagedOutboundChoiceKind.Selector
-                            },
-                        ),
-                    )
+                .filter { selector ->
+                    if (selector.value.nodeNameRegex.isBlank()) {
+                        selector.value.outbounds.isNotEmpty()
+                    } else {
+                        regexMembers(selector.tag).isNotEmpty()
+                    }
                 }
+                .mapTo(this, ::selectorChoice)
             outbounds
                 .filter { outbound -> outbound.value.groupId in enabledGroupIds }
-                .forEach { outbound ->
-                    add(
-                        ManagedOutboundChoice(
-                            tag = outbound.tag,
-                            label = outbound.value.remarks,
-                            kind = when (outbound.value.type) {
-                                SingBoxSelectorTypeSelector -> ManagedOutboundChoiceKind.Selector
-                                SingBoxSelectorTypeUrlTest -> ManagedOutboundChoiceKind.UrlTest
-                                else -> ManagedOutboundChoiceKind.Outbound
-                            },
-                            groupName = enabledGroupsById[outbound.value.groupId]
-                                ?.value
-                                ?.name
-                                ?.trim()
-                                ?.takeIf(String::isNotEmpty),
-                        ),
-                    )
-                }
+                .mapTo(this, ::outboundChoice)
             if (includeEndpoints) {
                 endpoints.forEach { endpoint ->
                     add(
@@ -922,7 +1016,13 @@ private class ManagedOutboundReferenceIndex(state: AppState) {
             .stableSortedByKindPriority()
     }
 
-    fun tagsDependingOn(targets: Set<String>): Set<String> {
+    fun tagsDependingOn(targets: Set<String>): Set<String> =
+        if (targets.isEmpty()) emptySet() else tagsDependingOn(targets, referenceGraph.reverseDependencies)
+
+    private fun tagsDependingOn(
+        targets: Set<String>,
+        reverseDependencies: Map<String, Set<String>>,
+    ): Set<String> {
         if (targets.isEmpty()) return emptySet()
         val pending = ArrayDeque<String>()
         targets.forEach(pending::addLast)
@@ -935,7 +1035,7 @@ private class ManagedOutboundReferenceIndex(state: AppState) {
         return dependents
     }
 
-    private fun buildReverseDependencies(): Map<String, Set<String>> {
+    private fun buildReferenceGraph(): ManagedOutboundReferenceGraph {
         val reverse = mutableMapOf<String, MutableSet<String>>()
         buildList {
             add(APP_DIRECT_OUTBOUND)
@@ -951,13 +1051,53 @@ private class ManagedOutboundReferenceIndex(state: AppState) {
                     reverse.getOrPut(dependency, ::mutableSetOf).add(source)
                 }
             }
-        return reverse
+        val candidates by lazy(LazyThreadSafetyMode.NONE) {
+            outbounds
+                .filter { outbound ->
+                    outbound.value.groupId in enabledGroupIds &&
+                        outbound.value.type != SingBoxSelectorTypeSelector &&
+                        outbound.value.type != SingBoxSelectorTypeUrlTest &&
+                        outbound.json != null
+                }
+                .map { outbound ->
+                    SelectorTargetSearchCandidate(
+                        tag = outbound.tag,
+                        label = outbound.value.remarks.trim(),
+                        groupName = null,
+                    )
+                }
+        }
+        val regexMembers = buildMap {
+            selectors
+                .filter { it.value.nodeNameRegex.isNotBlank() }
+                .sortedBy { it.value.id }
+                .forEach { selector ->
+                    // The global selector also includes custom selectors in the compiled config.
+                    val dependents = tagsDependingOn(setOf(selector.tag, APP_GLOBAL_SELECTOR), reverse)
+                    val groupIds = selector.value.matchOutboundGroupIds?.toSet()
+                    val scopedCandidates = if (groupIds == null) candidates else candidates.filter { candidate ->
+                        outboundsByTag.getValue(candidate.tag).value.groupId in groupIds
+                    }
+                    val matches = filterSelectorTargets(
+                        targets = scopedCandidates,
+                        query = selector.value.nodeNameRegex,
+                        regexEnabled = true,
+                    ).matchedTags.filterNot(dependents::contains)
+                    put(selector.tag, matches)
+                    matches.forEach { member ->
+                        reverse.getOrPut(member, ::mutableSetOf).add(selector.tag)
+                    }
+                }
+        }
+        return ManagedOutboundReferenceGraph(reverse, regexMembers)
     }
 
     private fun dependenciesOf(tag: String): List<String> = when (tag) {
         APP_DIRECT_OUTBOUND -> emptyList()
         APP_GLOBAL_SELECTOR -> globalDependencies
-        in selectorsByTag -> selectorsByTag.getValue(tag).value.outbounds
+        in selectorsByTag -> selectorsByTag.getValue(tag).value.let { selector ->
+            if (selector.nodeNameRegex.isBlank()) selector.outbounds else emptyList()
+        }
         in groupsByTag -> outboundsByGroup[groupsByTag.getValue(tag).value.id]
             .orEmpty()
             .map(IndexedOutbound::tag)
@@ -991,6 +1131,11 @@ private class ManagedOutboundReferenceIndex(state: AppState) {
         }
     }
 }
+
+private data class ManagedOutboundReferenceGraph(
+    val reverseDependencies: Map<String, Set<String>>,
+    val regexMembersByTag: Map<String, List<String>>,
+)
 
 private data class IndexedOutboundGroup(
     val value: OutboundGroupState,
@@ -1052,7 +1197,7 @@ internal fun SingBoxRouteRuleState.updateManagedPreferredByReferences(
         preferredBy.isNotEmpty() && updatedPreferredBy.isEmpty()
     val lostEnabledChild =
         type == SingBoxRouteRuleTypeLogical &&
-            logicalRules.zip(updatedLogicalRules).any { (previous, updated) ->
+            logicalRules.zip(updatedLogicalRules).any { [previous, updated] ->
                 previous.enabled && !updated.enabled
             }
     return copy(
@@ -1072,7 +1217,7 @@ private fun SingBoxRouteRuleState.updateManagedRuleSetReferences(
     val lostRequiredReference = ruleSet.isNotEmpty() && updatedRuleSet.isEmpty()
     val lostEnabledChild =
         type == SingBoxRouteRuleTypeLogical &&
-            logicalRules.zip(updatedLogicalRules).any { (previous, updated) ->
+            logicalRules.zip(updatedLogicalRules).any { [previous, updated] ->
                 previous.enabled && !updated.enabled
             }
     return copy(
@@ -1091,7 +1236,7 @@ private fun SingBoxRouteRuleState.disableUnavailableInboundReferences(
     val hasUnavailableReference = inbound.any { tag -> tag !in availableTags }
     val lostEnabledChild =
         type == SingBoxRouteRuleTypeLogical &&
-            logicalRules.zip(updatedLogicalRules).any { (previous, updated) ->
+            logicalRules.zip(updatedLogicalRules).any { [previous, updated] ->
                 previous.enabled && !updated.enabled
             }
     return copy(
@@ -1109,7 +1254,7 @@ private fun SingBoxRouteRuleState.disableUnavailableRuleSetReferences(
     val hasUnavailableReference = ruleSet.any { tag -> tag !in availableTags }
     val lostEnabledChild =
         type == SingBoxRouteRuleTypeLogical &&
-            logicalRules.zip(updatedLogicalRules).any { (previous, updated) ->
+            logicalRules.zip(updatedLogicalRules).any { [previous, updated] ->
                 previous.enabled && !updated.enabled
             }
     return copy(
@@ -1141,7 +1286,7 @@ internal fun SingBoxDnsRuleState.updateManagedMatchReferences(
     }
     val lostEnabledChild =
         type == SingBoxDnsRuleTypeLogical &&
-            logicalRules.zip(updatedLogicalRules).any { (previous, updated) ->
+            logicalRules.zip(updatedLogicalRules).any { [previous, updated] ->
                 previous.enabled && !updated.enabled
             }
     return copy(
@@ -1169,7 +1314,7 @@ private fun SingBoxDnsRuleState.disableUnavailableDnsMatchReferences(
         }
     val lostEnabledChild =
         type == SingBoxDnsRuleTypeLogical &&
-            logicalRules.zip(updatedLogicalRules).any { (previous, updated) ->
+            logicalRules.zip(updatedLogicalRules).any { [previous, updated] ->
                 previous.enabled && !updated.enabled
             }
     return copy(
@@ -1192,7 +1337,7 @@ private fun SingBoxDnsRuleState.disableUnavailableDnsEvaluationReferences(
         }
     val lostEnabledChild =
         type == SingBoxDnsRuleTypeLogical &&
-            logicalRules.zip(updatedLogicalRules).any { (previous, updated) ->
+            logicalRules.zip(updatedLogicalRules).any { [previous, updated] ->
                 previous.enabled && !updated.enabled
             }
     return copy(

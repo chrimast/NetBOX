@@ -57,6 +57,7 @@ import ui.components.AsteriskFilterChip
 import ui.components.AsteriskPullToRefreshBox
 import ui.components.AsteriskScaffold
 import ui.layout.pageContentPaddingWithCutout
+import ui.layout.pageReadableWidth
 import ui.layout.pageListPadding
 import ui.icons.AsteriskIcons as Icons
 
@@ -82,7 +83,7 @@ fun LogcatLogsPage(
     val services = LocalAppServices.current
     LogViewerPage(
         padding = padding,
-        title = stringResource(R.string.logcat_logs_title),
+        title = stringResource(R.string.settings_logcat),
         repository = services.logcatRepository,
         levelFilters = LogcatLogLevelFilters,
     )
@@ -167,14 +168,10 @@ private fun LogViewerPage(
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(
-                                text = stringResource(
-                                    R.string.logs_page_subtitle,
-                                    pluralStringResource(
-                                        R.plurals.logs_total_count,
-                                        logEntries.size,
-                                        logEntries.size,
-                                    ),
-                                    stringResource(if (paused) R.string.logs_paused else R.string.logs_live),
+                                text = pluralStringResource(
+                                    R.plurals.logs_total_count,
+                                    logEntries.size,
+                                    logEntries.size,
                                 ),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -252,7 +249,7 @@ private fun LogViewerPage(
             isRefreshing = refreshing,
             onRefresh = ::refresh,
             indicatorTopPadding = listPadding.calculateTopPadding(),
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier.pageReadableWidth().fillMaxSize(),
         ) {
             LazyColumn(
                 state = lazyListState,

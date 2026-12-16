@@ -20,11 +20,13 @@ val isBuildingAppBundle = gradle.startParameter.taskNames.any { requestedTask ->
 
 android {
     namespace = "app"
+    buildToolsVersion = ProjectConfig.BUILD_TOOLS_VERSION
     compileSdk {
         version = release(ProjectConfig.TARGET_SDK) {
             minorApiLevel = ProjectConfig.TARGET_SDK_MINOR
         }
     }
+    ndkVersion = ProjectConfig.NDK_VERSION
 
     // Built-in Kotlin inherits this JVM target.
     compileOptions {
@@ -148,6 +150,7 @@ dependencies {
     implementation(libs.androidx.room.runtime)
     implementation(libs.androidx.work.runtime)
     implementation(libs.androidx.activity.compose)
+    implementation(libs.androidx.window)
     implementation(libs.coil)
     implementation(libs.coil.compose)
     implementation(libs.dexlib2)
@@ -223,6 +226,7 @@ val aboutLibrariesJsonFile = layout.projectDirectory.file("src/main/assets/about
 val updateAboutLibrariesJson = tasks.register<GenerateAboutLibrariesJsonTask>("updateAboutLibrariesJson") {
     group = "documentation"
     description = "Update files/aboutlibraries.json from current app dependency metadata."
+    jsonContents.set(aboutLibrariesJson(project))
     outputFile.set(aboutLibrariesJsonFile)
 }
 

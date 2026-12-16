@@ -3,12 +3,8 @@
 
 package ui.layout
 
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
-import ui.components.AsteriskTopAppBar
 import androidx.compose.material3.TopAppBarScrollBehavior
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.calculateEndPadding
@@ -25,18 +21,30 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 
-private val ReadablePageMaxWidth = 1120.dp
-
-fun Modifier.pageReadableWidth(): Modifier = this
+fun Modifier.pageReadableWidth(maxWidth: Dp = 1120.dp): Modifier = this
     .fillMaxWidth()
     .wrapContentWidth(Alignment.CenterHorizontally)
-    .widthIn(max = ReadablePageMaxWidth)
+    .widthIn(max = maxWidth)
     .fillMaxWidth()
+
+@Composable
+internal fun rememberRuleGridColumns(maxWidth: Dp, padding: PaddingValues): Int {
+    val direction = LocalLayoutDirection.current
+    val contentWidth = maxWidth - padding.calculateStartPadding(direction) - padding.calculateEndPadding(direction)
+    val minimumCardWidth = 320.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+    return if (contentWidth >= minimumCardWidth * 2 + 12.dp) 2 else 1
+}
+
+internal val SingleColumnPageMaxWidth = 760.dp
+
+internal fun Modifier.singleColumnPageWidth(): Modifier =
+    pageReadableWidth(maxWidth = SingleColumnPageMaxWidth)
 
 @Composable
 fun Modifier.pageHorizontalPadding(): Modifier = pageReadableWidth()
@@ -79,11 +87,13 @@ fun pageContentPadding(
     extraEnd: Dp = 0.dp,
 ): PaddingValues {
     val topPadding = innerPadding.calculateTopPadding() + extraTop
-    val bottomPadding = if (isWideScreen) {
+    val outerBottomPadding = if (isWideScreen) {
         WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + outerPadding.calculateBottomPadding()
     } else {
         outerPadding.calculateBottomPadding()
     }
+    // Standalone windows have no outer page padding; retain their Scaffold's system-bar inset.
+    val bottomPadding = maxOf(innerPadding.calculateBottomPadding(), outerBottomPadding)
     return remember(topPadding, bottomPadding, extraStart, extraEnd) {
         PaddingValues(
             top = topPadding,
@@ -127,36 +137,3 @@ fun pageListPadding(
         bottom = contentPadding.calculateBottomPadding() + bottomExtra,
     )
 }
-
-@Composable
-fun AdaptiveTopAppBar(
-    title: String,
-    isWideScreen: Boolean,
-    scrollBehavior: TopAppBarScrollBehavior,
-    modifier: Modifier = Modifier,
-    subtitle: String = "",
-    navigationIcon: @Composable () -> Unit = {},
-    actions: @Composable RowScope.() -> Unit = {},
-    bottomContent: @Composable () -> Unit = {},
-) {
-    AsteriskTopAppBar(
-        title = {
-            androidx.compose.foundation.layout.Column {
-                Text(title, style = MaterialTheme.typography.titleLarge)
-                if (subtitle.isNotBlank()) {
-                    Text(
-                        subtitle,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                bottomContent()
-            }
-        },
-        modifier = modifier,
-        scrollBehavior = scrollBehavior,
-        navigationIcon = navigationIcon,
-        actions = actions,
-    )
-}
-

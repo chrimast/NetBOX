@@ -7,25 +7,27 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import app.LocalAppServices
+import ui.navigation.LocalSceneLifecycle
 
 internal enum class MonitoringIntent {
     Home,
     Connections,
+    ConnectionOverlay,
+    Dns,
     Resource,
     Traffic,
     Network,
 }
 
 internal data class MonitoringPlan(
-    val runtimeSummaryIntervalMillis: Long? = null,
+    val observeRuntimeSummary: Boolean = false,
+    val observeDnsEvents: Boolean = false,
     val connectionIntervalMillis: Long? = null,
     val resourceIntervalMillis: Long? = null,
     val trafficIntervalMillis: Long? = null,
     val collectConnectionDetails: Boolean = false,
     val recordResourceHistory: Boolean = false,
-    val recordTrafficHistory: Boolean = false,
     val refreshLocalNetworkOnEnter: Boolean = false,
     val networkPageVisible: Boolean = false,
 )
@@ -34,6 +36,7 @@ internal fun resolveMonitoringPlan(counts: Map<MonitoringIntent, Int>): Monitori
     fun observes(intent: MonitoringIntent): Boolean = counts[intent]?.let { count -> count > 0 } == true
 
     val home = observes(MonitoringIntent.Home)
+    val connectionOverlay = observes(MonitoringIntent.ConnectionOverlay)
     val connections = observes(MonitoringIntent.Connections)
     val resource = observes(MonitoringIntent.Resource)
     val traffic = observes(MonitoringIntent.Traffic)
@@ -41,11 +44,8 @@ internal fun resolveMonitoringPlan(counts: Map<MonitoringIntent, Int>): Monitori
     val any = home || connections || resource || traffic || network
 
     return MonitoringPlan(
-        runtimeSummaryIntervalMillis = when {
-            !any -> null
-            home && !connections && !resource && !traffic && !network -> HomeMonitoringIntervalMillis
-            else -> DetailMonitoringIntervalMillis
-        },
+        observeRuntimeSummary = any || connectionOverlay,
+        observeDnsEvents = connectionOverlay || observes(MonitoringIntent.Dns),
         // The resource page only shows the connection count and today's traffic, so it uses the
         // lightweight home cadence: polling connection details would load the core it is measuring.
         connectionIntervalMillis = when {
@@ -55,7 +55,7 @@ internal fun resolveMonitoringPlan(counts: Map<MonitoringIntent, Int>): Monitori
         },
         resourceIntervalMillis = when {
             resource || traffic -> DetailMonitoringIntervalMillis
-            home -> HomeMonitoringIntervalMillis
+            home || connectionOverlay -> HomeMonitoringIntervalMillis
             else -> null
         },
         trafficIntervalMillis = when {
@@ -65,7 +65,6 @@ internal fun resolveMonitoringPlan(counts: Map<MonitoringIntent, Int>): Monitori
         },
         collectConnectionDetails = connections,
         recordResourceHistory = resource,
-        recordTrafficHistory = traffic,
         refreshLocalNetworkOnEnter = home && !network,
         networkPageVisible = network,
     )
@@ -110,30 +109,42 @@ internal class MonitoringObservation(
     }
 }
 
-@Composable
-internal fun ObserveMonitoring(intent: MonitoringIntent, pageSessionId: String? = null) {
-    val repository = LocalAppServices.current.monitoring
-    val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(repository, intent, pageSessionId, lifecycleOwner) {
-        var observation: MonitoringObservation? = null
-        fun synchronizeObservation() {
-            val visible = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
-            if (visible && observation == null) {
-                observation = repository.observe(intent, pageSessionId)
-            } else if (!visible) {
-                observation?.close()
-                observation = null
-            }
-        }
-        val observer = LifecycleEventObserver { _, _ -> synchronizeObservation() }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        synchronizeObservation()
-        onDispose {
-            lifecycleOwner.lifecycle.removeObserver(observer)
+internal fun MonitoringRepository.observeWhileStarted(
+    intent: MonitoringIntent,
+    lifecycle: Lifecycle,
+    pageSessionId: String? = null,
+): MonitoringObservation {
+    var observation: MonitoringObservation? = null
+    fun synchronizeObservation() {
+        val started = lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        if (started && observation == null) {
+            observation = observe(intent, pageSessionId)
+        } else if (!started) {
             observation?.close()
+            observation = null
         }
+    }
+    val observer = LifecycleEventObserver { _, _ -> synchronizeObservation() }
+    lifecycle.addObserver(observer)
+    synchronizeObservation()
+    return MonitoringObservation {
+        lifecycle.removeObserver(observer)
+        observation?.close()
+    }
+}
+
+@Composable
+internal fun ObserveMonitoring(
+    intent: MonitoringIntent,
+    pageSessionId: String? = null,
+    repository: MonitoringRepository = LocalAppServices.current.monitoring,
+) {
+    val lifecycle = LocalSceneLifecycle.current
+    DisposableEffect(repository, intent, pageSessionId, lifecycle) {
+        val observation = repository.observeWhileStarted(intent, lifecycle, pageSessionId)
+        onDispose { observation.close() }
     }
 }
 
 private const val DetailMonitoringIntervalMillis = 1_000L
-private const val HomeMonitoringIntervalMillis = 3_000L
+private const val HomeMonitoringIntervalMillis = 4_000L

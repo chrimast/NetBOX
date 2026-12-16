@@ -96,7 +96,8 @@ internal class ProxyServiceUseCase(
         null
     }
 
-    private suspend fun start(state: AppState): ProxyServiceResult {
+    /** An explicit start never turns an already running proxy off. */
+    suspend fun start(state: AppState): ProxyServiceResult {
         return runCatching {
             proxyEngine.start(ProxyEngineStartRequest(state), requestVpnPermission)
         }.fold(
@@ -138,7 +139,10 @@ internal class ProxyServiceUseCase(
 
     private fun RootOperationResult.toProxyServiceFailure(action: RootRequestedAction): ProxyServiceResult.Failed {
         logRootResult(toSanitizedLogRecord(action))
-        return ProxyServiceResult.Failed(RootOperationBlockedException(this))
+        return ProxyServiceResult.Failed(
+            RootOperationBlockedException(this),
+            stopping = action == RootRequestedAction.StopOwn,
+        )
     }
 
     private fun Throwable.toProxyServiceFailure(action: RootRequestedAction): ProxyServiceResult.Failed {
@@ -153,11 +157,12 @@ internal class ProxyServiceUseCase(
             else -> RootOperationResult.Failure(RootFailureKind.StartFailure)
         }
         logRootResult(rootResult.toSanitizedLogRecord(action))
-        return if (this is RootRuntimeConflictException || this is RootRuntimeBusyException) {
-            ProxyServiceResult.Failed(RootOperationBlockedException(rootResult))
+        val error = if (this is RootRuntimeConflictException || this is RootRuntimeBusyException) {
+            RootOperationBlockedException(rootResult)
         } else {
-            ProxyServiceResult.Failed(this)
+            this
         }
+        return ProxyServiceResult.Failed(error, stopping = action == RootRequestedAction.StopOwn)
     }
 
     private fun logRootResult(record: RootOperationLogRecord) {
@@ -171,7 +176,7 @@ internal sealed interface ProxyServiceResult {
         val appState: AppState? = null,
     ) : ProxyServiceResult
 
-    data class Failed(val error: Throwable) : ProxyServiceResult
+    data class Failed(val error: Throwable, val stopping: Boolean = false) : ProxyServiceResult
 }
 
 private val LocalRootOwner = RootRuntimeOwner.AsteriskBox

@@ -11,18 +11,20 @@ import org.gradle.api.tasks.TaskAction
 object ProjectConfig {
     const val JVM_VERSION = 26
     const val PROJECT_NAME = "NetBOX"
-    const val VERSION_NAME = "1.2.2-netbox.2"
-    const val VERSION_CODE = 1020202
+    const val VERSION_NAME = "1.2.6-netbox.1"
+    const val VERSION_CODE = 1020601
     const val PACKAGE_NAME = "org.asterisk.zcc.abox"
-    const val ASTERISKD_VERSION = "v2.3.4"
-    const val BPF2SOCKS_VERSION = "v1.2.2"
-    const val BPF_MATCHER_VERSION = "v1.0.2"
-    const val ENHANCE_VERSION = "v1.0.8"
+    const val ASTERISKD_VERSION = "v2.4.3"
+    const val BPF2SOCKS_VERSION = "v1.2.6"
+    const val BPF_MATCHER_VERSION = "v1.0.3"
+    const val ENHANCE_VERSION = "v1.0.10"
     const val ANDROID_LIB_BOX_LITE_VERSION = "v1.15.0-alpha.15-reF1nd-netbox"
-    const val HEV_SOCKS5_TUNNEL_VERSION = "2.19.3"
+    const val HEV_SOCKS5_TUNNEL_VERSION = "2.21.0"
+    const val BUILD_TOOLS_VERSION = "37.0.0"
     const val TARGET_SDK = 37
     const val TARGET_SDK_MINOR = 2
     const val MIN_SDK = 26
+    const val NDK_VERSION = "30.0.16248370"
     val SUPPORTED_ANDROID_ABIS = listOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
 }
 

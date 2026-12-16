@@ -5,12 +5,13 @@ package ui.feedback
 
 import android.content.Context
 import android.widget.Toast
+import androidx.annotation.StringRes
+import app.R
 import features.logs.FailureLogContext
 import features.logs.GenericUserActionFailureContext
 import features.logs.reportFailure
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import app.R
 
 internal class AndroidToastTipNotifier(context: Context) {
     private val appContext = context.applicationContext
@@ -21,14 +22,20 @@ internal class AndroidToastTipNotifier(context: Context) {
         }
     }
 
+    internal suspend fun showStartFailure(
+        error: Throwable,
+        runMode: Int,
+        @StringRes titleRes: Int = R.string.proxy_error_dialog_title,
+    ) {
+        appContext.reportProxyStartFailure(error, runMode, titleRes)?.let { show(it) }
+    }
+
     suspend fun showError(
         error: Throwable,
         fallbackMessage: String? = null,
         failureContext: FailureLogContext = GenericUserActionFailureContext,
     ) {
-        val rootMessage = error.rootOperationTipMessageOrNull { owner ->
-            appContext.getString(R.string.root_foreign_owner_conflict, owner)
-        }
+        val rootMessage = error.rootOperationTipMessageOrNull(appContext)
         deliverErrorFeedback(
             error = error,
             fallbackMessage = rootMessage ?: fallbackMessage,

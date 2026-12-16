@@ -3,20 +3,15 @@
 
 package engine.singbox.runtime
 
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.transformLatest
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration.Companion.milliseconds
@@ -29,11 +24,7 @@ internal data class SingBoxDelayTestPlan(
     // resolves through its selected leaf's URL test history.
     val targetNames: Set<String>,
     val baselineTimes: Map<String, Long>,
-)
-
-internal data class SingBoxDelayCommandSubmissions(
-    val successfulNames: Set<String>,
-    val failedNames: Set<String>,
+    val selectedLeaves: Map<String, String> = emptyMap(),
 )
 
 internal enum class SingBoxDelayAwaitCompletion {
@@ -48,21 +39,60 @@ internal data class SingBoxDelayAwaitResult(
     val freshDelays: Map<String, Int>,
 )
 
+/**
+ * Single-node tests share the scheduler, including an already running automatic probe.
+ * One group batch may run alongside them; starting that batch still preempts the probe.
+ */
 internal class SingBoxDelayTestRunGate {
     private val lock = Any()
-    private var owner: Any? = null
+    private data class Entry(val nodeName: String?, val probe: Job?)
+    private val owners = mutableMapOf<Any, Entry>()
 
-    fun acquire(): SingBoxDelayTestRunLease = synchronized(lock) {
-        check(owner == null) { "sing-box delay test is already running" }
+    suspend fun acquire(nodeName: String? = null): SingBoxDelayTestRunLease {
+        while (true) {
+            val probe = synchronized(lock) {
+                check(owners.values.none { it.nodeName == nodeName }) { "sing-box delay test is already running" }
+                val automatic = owners.values.firstNotNullOfOrNull(Entry::probe)
+                if (nodeName != null || automatic == null) return take(nodeName, probe = null)
+                automatic
+            }
+            probe.cancelAndJoin()
+        }
+    }
+
+    /** Takes the gate for [probe] only when it is free; the probe never waits or preempts. */
+    fun tryAcquirePreemptible(probe: Job, nodeName: String): SingBoxDelayTestRunLease? = synchronized(lock) {
+        if (owners.isNotEmpty()) null else take(nodeName, probe)
+    }
+
+    private fun take(nodeName: String?, probe: Job?): SingBoxDelayTestRunLease {
         val token = Any()
-        owner = token
-        SingBoxDelayTestRunLease(this, token)
+        owners[token] = Entry(nodeName, probe)
+        return SingBoxDelayTestRunLease(this, token)
     }
 
     internal fun release(token: Any) {
         synchronized(lock) {
-            if (owner === token) owner = null
+            owners.remove(token)
         }
+    }
+}
+
+/**
+ * Rate limit for background probes, per target: the same tag is probed at most once per
+ * [intervalMillis], while a different tag is always let through. Lives with the runtime, not the
+ * UI, so recreating the activity does not reset it.
+ */
+internal class SingBoxDelayProbeThrottle(private val intervalMillis: Long) {
+    private val lock = Any()
+    private var lastTarget: String? = null
+    private var lastAtMillis = 0L
+
+    fun take(target: String, nowMillis: Long): Boolean = synchronized(lock) {
+        if (target == lastTarget && nowMillis - lastAtMillis < intervalMillis) return false
+        lastTarget = target
+        lastAtMillis = nowMillis
+        true
     }
 }
 
@@ -125,6 +155,7 @@ internal fun buildSingBoxDelayTestPlan(
         baselineTimes = targetNames.associateWith { name ->
             proxies.nodeByName[name]?.delayUpdatedAtEpochSeconds ?: Long.MIN_VALUE
         },
+        selectedLeaves = targetNames.mapNotNull { name -> proxies.delayTestLeaf(name)?.let { name to it } }.toMap(),
     )
 }
 
@@ -132,19 +163,28 @@ internal fun buildSingBoxProxyDelayTestPlan(
     proxies: SingBoxProxiesState,
     proxyName: String,
 ): SingBoxDelayTestPlan {
-    if (proxies.groups.any { group -> group.name == proxyName }) {
-        return buildSingBoxDelayTestPlan(proxies, proxyName)
-    }
-    val proxy = requireNotNull(proxies.nodeByName[proxyName]) {
+    val leaf = requireNotNull(proxies.delayTestLeaf(proxyName)) {
         "sing-box proxy is unavailable: $proxyName"
     }
+    require(proxies.nodeByName.containsKey(leaf)) { "sing-box proxy is unavailable: $leaf" }
+    val targets = setOf(proxyName, leaf)
     return SingBoxDelayTestPlan(
-        leafTargetNames = listOf(proxyName),
-        targetNames = setOf(proxyName),
-        baselineTimes = mapOf(
-            proxyName to (proxy.delayUpdatedAtEpochSeconds ?: Long.MIN_VALUE),
-        ),
+        leafTargetNames = listOf(leaf),
+        targetNames = targets,
+        baselineTimes = targets.associateWith { proxies.nodeByName[it]?.delayUpdatedAtEpochSeconds ?: Long.MIN_VALUE },
+        selectedLeaves = mapOf(proxyName to leaf),
     )
+}
+
+internal fun SingBoxProxiesState.delayTestLeaf(name: String): String? {
+    var current = name
+    val visited = mutableSetOf<String>()
+    repeat(groups.size + 1) {
+        val group = groups.firstOrNull { it.name == current } ?: return current
+        if (!visited.add(group.name) || group.now.isBlank()) return null
+        current = group.now
+    }
+    return null
 }
 
 internal fun SingBoxDelayTestPlan.freshnessBaselines(
@@ -156,52 +196,10 @@ internal fun SingBoxDelayTestPlan.freshnessBaselines(
     )
 }
 
-internal suspend fun submitSingBoxDelayCommandsAsync(
-    submissionNames: List<String>,
-    concurrency: Int,
-    onCompleted: suspend () -> Unit = {},
-    submit: suspend (String) -> Unit,
-): SingBoxDelayCommandSubmissions {
-    val distinctNames = submissionNames.distinct()
-    if (distinctNames.isEmpty()) {
-        return SingBoxDelayCommandSubmissions(
-            successfulNames = emptySet(),
-            failedNames = emptySet(),
-        )
-    }
-    val semaphore = Semaphore(concurrency.coerceAtLeast(1))
-    val outcomes = coroutineScope {
-        distinctNames.map { name ->
-            async {
-                val succeeded = runCatching {
-                    // The callback blocks on the daemon-side measurement;
-                    // keep it off the caller's thread (UI/Default) and let
-                    // the semaphore bound how many measurements run at once.
-                    semaphore.withPermit { withContext(Dispatchers.IO) { submit(name) } }
-                }.onFailure { error ->
-                    if (error is CancellationException) throw error
-                }.isSuccess
-                // Progress hook: fires once per finished name, success or
-                // failure; skipped when the run was cancelled.
-                onCompleted()
-                succeeded
-            }
-        }.awaitAll()
-    }
-    val successfulNames = linkedSetOf<String>()
-    val failedNames = linkedSetOf<String>()
-    distinctNames.forEachIndexed { index, name ->
-        if (outcomes[index]) successfulNames += name else failedNames += name
-    }
-    return SingBoxDelayCommandSubmissions(
-        successfulNames = successfulNames,
-        failedNames = failedNames,
-    )
+internal fun singBoxDelayTimestampWaitMillis(baselineSeconds: Long, nowMillis: Long): Long {
+    val nowSeconds = nowMillis / 1_000L
+    return if (baselineSeconds < nowSeconds) 0L else (nowSeconds + 1L) * 1_000L - nowMillis + 1L
 }
-
-internal fun SingBoxDelayTestPlan.knownSubmissionFailures(
-    submissions: SingBoxDelayCommandSubmissions,
-): Set<String> = submissions.failedNames
 
 internal fun SingBoxDelayTestPlan.deadlineMillis(
     connectionTestTimeoutMillis: Int,
@@ -292,10 +290,12 @@ private data class SingBoxDelayObservation(
 
 internal fun SingBoxDelayTestPlan.finish(
     delays: Map<String, Int>,
-): SingBoxDelayResult = SingBoxDelayResult(
-    delays = delays,
-    failedTargets = targetNames - delays.keys,
-)
+): SingBoxDelayResult {
+    val resolved = targetNames.mapNotNull { name ->
+        (delays[name] ?: selectedLeaves[name]?.let(delays::get))?.let { name to it }
+    }.toMap()
+    return SingBoxDelayResult(delays = resolved, failedTargets = targetNames - resolved.keys)
+}
 
 internal fun mergeSingBoxDelayFailures(
     currentFailureBaselines: Map<String, Long>,

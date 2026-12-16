@@ -14,7 +14,10 @@ import engine.proxy.toLocalProxyOptions
 import engine.singbox.runtime.SingBoxConnection
 import engine.singbox.runtime.SingBoxConnectionsState
 import engine.singbox.runtime.SingBoxRuntimeRepository
+import engine.singbox.runtime.connectionCounts
 import features.logs.AndroidAppLogger
+import features.monitoring.dns.DnsMonitorCollector
+import features.monitoring.dns.DnsMonitorTarget
 import features.monitoring.network.AddressFamily
 import features.monitoring.network.AndroidNetworkMonitor
 import features.monitoring.network.PublicNetworkProbeClient
@@ -36,13 +39,16 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
@@ -70,6 +76,7 @@ internal class MonitoringRepository(
         proxyProvider = { resolvePublicProbeProxy() },
     )
     private val trafficLedgerStore = TrafficLedgerStore(context)
+    private val dnsCollector by lazy { DnsMonitorCollector(context.applicationContext) }
     private var previousProcessSnapshot: ProcessTickSnapshot? = null
     private var previousProcessSource: ProcessStatsSourceKind? = null
     private var networkPageWasVisible = false
@@ -88,22 +95,40 @@ internal class MonitoringRepository(
     )
 
     val state: StateFlow<MonitoringState> = mutableState.asStateFlow()
+    val dns get() = dnsCollector.state
+    val dnsAvailable: Flow<Boolean> = stateStore.state
+        .map { it.runMode to it.proxyRunning }
+        .distinctUntilChanged()
+        .map { (runMode, _) -> singBoxRuntime.usesBundledCore(runMode) }
+        .distinctUntilChanged()
 
     init {
         appScope.launch {
+            var dnsJob: Job? = null
             observerCounts
                 .map(::resolveMonitoringPlan)
+                .distinctUntilChanged()
+                .map { plan ->
+                    if (plan.observeDnsEvents && dnsJob == null) {
+                        dnsJob = launch { collectDnsEvents() }
+                    } else if (!plan.observeDnsEvents && dnsJob != null) {
+                        dnsJob?.cancelAndJoin()
+                        dnsJob = null
+                    }
+                    // Changes to other monitoring demands do not restart DNS.
+                    plan.copy(observeDnsEvents = false)
+                }
                 .distinctUntilChanged()
                 .collectLatest { plan ->
                     updateNetworkPageVisibility(plan.networkPageVisible)
                     if (plan.refreshLocalNetworkOnEnter) refreshLocalNetworkSnapshot()
                     coroutineScope {
-                        plan.runtimeSummaryIntervalMillis?.let { interval ->
+                        if (plan.observeRuntimeSummary) {
                             launch {
-                                while (currentCoroutineContext().isActive) {
-                                    refreshRuntimeSummary()
-                                    delay(interval.milliseconds)
-                                }
+                                singBoxRuntime.state
+                                    .map { runtime -> runtime.running }
+                                    .distinctUntilChanged()
+                                    .collect(::refreshRuntimeSummary)
                             }
                         }
                         plan.resourceIntervalMillis?.let { interval ->
@@ -113,11 +138,41 @@ internal class MonitoringRepository(
                             launch { collectConnections(interval, plan.collectConnectionDetails) }
                         }
                         plan.trafficIntervalMillis?.let { interval ->
-                            launch { collectTrafficStats(interval, plan.recordTrafficHistory) }
+                            launch { collectTrafficStats(interval) }
                         }
                     }
                 }
         }
+    }
+
+    private suspend fun collectDnsEvents() {
+        val target = combine(stateStore.state, singBoxRuntime.state) { app, runtime ->
+            val coreEpoch = runtime.serviceStartedAtMillis.takeIf { it > 0L }
+            DnsMonitorTarget(app.runMode, coreEpoch, runtime.running && coreEpoch != null)
+                .takeIf { app.proxyRunning }
+        }.distinctUntilChanged()
+        dnsCollector.observe(target) { singBoxRuntime.dnsEvents(stateStore.state.value) }
+    }
+
+    fun connectionOverlayStats(): Flow<ConnectionOverlayStats> {
+        val traffic = singBoxRuntime.state
+            .map { runtime -> runtime.traffic.takeIf { runtime.running && it.connected } }
+            .distinctUntilChanged()
+            .map { current ->
+                ConnectionOverlayStats(
+                    uploadRate = current?.latest?.up,
+                    downloadRate = current?.latest?.down,
+                    sessionUploadBytes = current?.totalUp,
+                    sessionDownloadBytes = current?.totalDown,
+                    trafficSamples = current?.let {
+                        singBoxRuntime.trafficHistorySnapshot(ConnectionOverlayTrafficSampleLimit)
+                    }.orEmpty(),
+                )
+            }
+        val resources = state.map { it.resource.cpuPercent to it.resource.memoryBytes }.distinctUntilChanged()
+        return combine(traffic, resources) { stats, (cpuPercent, memoryBytes) ->
+            stats.copy(cpuPercent = cpuPercent, memoryBytes = memoryBytes)
+        }.distinctUntilChanged()
     }
 
     fun observe(intent: MonitoringIntent, pageSessionId: String? = null): MonitoringObservation {
@@ -129,6 +184,8 @@ internal class MonitoringRepository(
             observerRegistry.release(intent)
         }
     }
+
+    suspend fun probeProxyEntry(hosts: List<String>, family: AddressFamily?) = networkMonitor.probeProxyEntry(hosts, family)
 
     fun refreshPublicNetworkProbe(family: AddressFamily? = null) {
         if (!networkPageWasVisible) return
@@ -164,12 +221,11 @@ internal class MonitoringRepository(
         return result
     }
 
-    private fun refreshRuntimeSummary() {
-        val runtime = singBoxRuntime.state.value
+    private fun refreshRuntimeSummary(running: Boolean) {
         mutableState.update { current ->
             current.copy(
-                serviceRunning = runtime.running,
-                network = current.network.copy(proxyConnected = runtime.running),
+                serviceRunning = running,
+                network = current.network.copy(proxyConnected = running),
             )
         }
     }
@@ -211,8 +267,12 @@ internal class MonitoringRepository(
                 val sameProcess = baseline != null && reading != null &&
                     baseline.pid == reading.snapshot.pid &&
                     baseline.startTimeTicks == reading.snapshot.startTimeTicks
-                val cpuPercent = reading?.snapshot?.let { current ->
-                    calculateProcessCpuPercent(baseline, current)
+                val cpuPercent = reading?.let { current ->
+                    calculateProcessCpuPercent(
+                        previous = baseline,
+                        current = current.snapshot,
+                        uptimeMillis = current.uptimeMillis,
+                    )
                 }
                 if (reading != null || isVpnMode) {
                     previousProcessSnapshot = reading?.snapshot
@@ -299,10 +359,7 @@ internal class MonitoringRepository(
         }
     }
 
-    private suspend fun collectTrafficStats(
-        intervalMillis: Long,
-        recordHistory: Boolean,
-    ) {
+    private suspend fun collectTrafficStats(intervalMillis: Long) {
         try {
             while (currentCoroutineContext().isActive) {
                 val runtime = singBoxRuntime.state.value
@@ -315,7 +372,6 @@ internal class MonitoringRepository(
                         ledger = trafficLedgerStore.snapshot(),
                         today = today,
                         runtimeTraffic = null,
-                        recordHistory = recordHistory,
                     )
                 } else {
                     val runtimeTraffic = runtime.traffic
@@ -349,9 +405,7 @@ internal class MonitoringRepository(
                             downloadBytesPerSecond = runtimeTraffic.latest.down,
                             sessionUploadBytes = runtimeTraffic.totalUp,
                             sessionDownloadBytes = runtimeTraffic.totalDown,
-                            sampleTimestampMillis = runtimeTraffic.latest.timestampMillis,
                         ),
-                        recordHistory = recordHistory,
                     )
                 }
                 delay(intervalMillis.milliseconds)
@@ -397,12 +451,14 @@ internal class MonitoringRepository(
             }
         }
         if (!includeDetails) {
-            singBoxRuntime.getConnectionCount(appState)
-                .onSuccess { activeCount ->
+            singBoxRuntime.getConnectionCounts(appState)
+                .onSuccess { counts ->
                     mutableState.update { current ->
                         current.copy(
                             connections = MonitoringConnectionsSummary(
-                                activeCount = activeCount,
+                                activeCount = counts.activeCount,
+                                directCount = counts.directCount,
+                                proxyCount = counts.proxyCount,
                                 status = ConnectionMonitorStatus.Available,
                             ),
                         )
@@ -425,6 +481,7 @@ internal class MonitoringRepository(
         }
         singBoxRuntime.getConnections(appState)
             .onSuccess { snapshot ->
+                val counts = snapshot.connections.connectionCounts()
                 mutableState.update { current ->
                     val detailSnapshot = deriveConnectionRates(
                         previous = current.connections.snapshot.takeIf { it.updatedAtMillis > 0L },
@@ -432,7 +489,9 @@ internal class MonitoringRepository(
                     )
                     current.copy(
                         connections = MonitoringConnectionsSummary(
-                            activeCount = detailSnapshot.connections.size,
+                            activeCount = counts.activeCount,
+                            directCount = counts.directCount,
+                            proxyCount = counts.proxyCount,
                             uploadBytesPerSecond = detailSnapshot.connections
                                 .sumKnownRates(SingBoxConnection::uploadBytesPerSecond),
                             downloadBytesPerSecond = detailSnapshot.connections
@@ -464,7 +523,6 @@ internal class MonitoringRepository(
         ledger: features.monitoring.traffic.TrafficLedger,
         today: String,
         runtimeTraffic: TrafficRuntimeSummary?,
-        recordHistory: Boolean,
     ) {
         mutableState.update { current ->
             current.copy(
@@ -477,22 +535,6 @@ internal class MonitoringRepository(
                     sevenDays = ledger.totalForLastDays(7, today),
                     thirtyDays = ledger.totalForLastDays(30, today),
                     dailyTotals = ledger.days,
-                    speedSamples = if (!recordHistory) {
-                        emptyList()
-                    } else runtimeTraffic?.let { summary ->
-                        val existing = current.traffic.speedSamples
-                        val withLatest = if (existing.lastOrNull()?.timestampMillis == summary.sampleTimestampMillis) {
-                            existing
-                        } else {
-                            existing + MonitoringTrafficSpeedSample(
-                                timestampMillis = summary.sampleTimestampMillis,
-                                uploadBytesPerSecond = summary.uploadBytesPerSecond,
-                                downloadBytesPerSecond = summary.downloadBytesPerSecond,
-                            )
-                        }
-                        withLatest.filter { sample -> sample.timestampMillis >= System.currentTimeMillis() - TrafficSpeedHistoryMillis }
-                            .takeLast(MaxTrafficSpeedSamples)
-                    } ?: current.traffic.speedSamples,
                 ),
             )
         }
@@ -513,7 +555,7 @@ internal class MonitoringRepository(
             mutableState.update { current ->
                 current.copy(
                     network = current.network.copy(
-                        publicProbe = current.network.publicProbe.copy(refreshing = false),
+                        publicProbe = current.network.publicProbe.copy(refreshingFamilies = emptyList()),
                     ),
                 )
             }
@@ -534,7 +576,9 @@ internal class MonitoringRepository(
         mutableState.update { current ->
             current.copy(
                 network = current.network.copy(
-                    publicProbe = current.network.publicProbe.copy(refreshing = true),
+                    publicProbe = current.network.publicProbe.copy(
+                        refreshingFamilies = family?.let(::listOf) ?: AddressFamily.entries,
+                    ),
                 ),
             )
         }
@@ -544,22 +588,16 @@ internal class MonitoringRepository(
                 val batch = if (family == null) publicNetworkProbeClient.probe() else null
                 val single = family?.let { selected -> publicNetworkProbeClient.probe(selected) }
                 if (generation != publicProbeGeneration || !networkPageWasVisible) return@launch
-                val completedAt = System.currentTimeMillis()
                 mutableState.update { current ->
                     val next = current.copy(
                         network = current.network.copy(
                             publicProbe = if (family == null) {
-                                applyPublicProbeAttempts(
-                                    previous = current.network.publicProbe,
-                                    batch = checkNotNull(batch),
-                                    completedAtMillis = completedAt,
-                                )
+                                applyPublicProbeAttempts(checkNotNull(batch))
                             } else {
                                 applyPublicProbeAttempt(
                                     previous = current.network.publicProbe,
                                     family = family,
                                     batch = checkNotNull(single),
-                                    completedAtMillis = completedAt,
                                 )
                             },
                         ),
@@ -574,7 +612,7 @@ internal class MonitoringRepository(
                     mutableState.update { current ->
                         current.copy(
                             network = current.network.copy(
-                                publicProbe = current.network.publicProbe.copy(refreshing = false),
+                                publicProbe = current.network.publicProbe.copy(refreshingFamilies = emptyList()),
                             ),
                         )
                     }
@@ -611,7 +649,6 @@ private data class TrafficRuntimeSummary(
     val downloadBytesPerSecond: Long,
     val sessionUploadBytes: Long,
     val sessionDownloadBytes: Long,
-    val sampleTimestampMillis: Long,
 )
 
 private fun List<SingBoxConnection>.sumKnownRates(selector: (SingBoxConnection) -> Long?): Long? {
@@ -622,7 +659,5 @@ private fun List<SingBoxConnection>.sumKnownRates(selector: (SingBoxConnection) 
     }
 }
 
-private const val TrafficSpeedHistoryMillis = 5L * 60L * 1_000L
-private const val MaxTrafficSpeedSamples = 301
 private const val MemoryMonitoringIntervalMillis = 3_000L
 private const val LogTag = "MonitoringRepository"

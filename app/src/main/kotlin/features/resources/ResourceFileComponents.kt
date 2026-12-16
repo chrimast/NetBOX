@@ -3,11 +3,14 @@
 
 package features.resources
 
+import ui.layout.LocalAdaptiveWindow
+import androidx.compose.ui.platform.LocalDensity
 import ui.components.AsteriskCancelButton
 import ui.components.AsteriskDropdownAnchor
 import ui.components.AsteriskDropdownMenuItem
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,7 +22,6 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
@@ -44,9 +46,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -61,6 +65,7 @@ import ui.components.AsteriskInfoChip
 import ui.components.AsteriskModalBottomSheet
 import ui.components.AsteriskSaveButton
 import ui.components.AsteriskStatusCard
+import ui.components.AsteriskStatusCardHeader
 import ui.components.AsteriskTonalButton
 import ui.text.formatTemplate
 import utils.ReadableByteUnit
@@ -96,10 +101,39 @@ internal fun ResourceOverviewCard(
     val sourceText = stringResource(R.string.settings_resource_files_source_value, sourceOptions[safeSource])
     val lastCheckText = stringResource(R.string.settings_resource_files_last_check)
         .formatTemplate("time" to lastUpdatedAtMillis.toReadableDateTimeOrDash())
+    val wideContent = LocalAdaptiveWindow.current.supportsWideContent
+    val inlineSource = wideContent && LocalDensity.current.fontScale <= 1.3f
+    val sourceAction: @Composable (Modifier) -> Unit = { actionModifier ->
+        TextButton(
+            onClick = { sourceMenuExpanded = true },
+            enabled = actionsEnabled && !updating,
+            modifier = actionModifier,
+        ) {
+            Text(stringResource(R.string.settings_resource_files_source))
+            Spacer(Modifier.width(4.dp))
+            AsteriskDropdownAnchor(
+                expanded = sourceMenuExpanded,
+                onDismissRequest = { sourceMenuExpanded = false },
+            ) {
+                sourceOptions.forEachIndexed { index, option ->
+                    AsteriskDropdownMenuItem(
+                        text = option,
+                        selected = index == safeSource,
+                        onClick = {
+                            sourceMenuExpanded = false
+                            onSourceChange(index)
+                        },
+                    )
+                }
+            }
+        }
+    }
     AsteriskStatusCard(
         modifier = modifier,
         status = "$sourceText\n$lastCheckText",
+        statusRowOffset = if (wideContent) 0.dp else 3.dp,
         controls = {
+            if (inlineSource) sourceAction(Modifier)
             AnimatedContent(
                 targetState = updating,
                 transitionSpec = AsteriskMotion.fadeThrough(statusEffectsMotion),
@@ -122,40 +156,29 @@ internal fun ResourceOverviewCard(
             }
         },
     ) {
-        // Move the hit-test bounds with the button, while keeping the title anchored.
-        Box(modifier = Modifier.fillMaxWidth().offset(x = 12.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth().offset(x = (-12).dp).padding(end = 48.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Storage,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                )
-                Text(
-                    text = stringResource(R.string.settings_resource_files_overview),
-                    modifier = Modifier.weight(1f),
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
-            // Keep the full touch target without letting it add space above the title.
-            IconButton(
-                onClick = onSettings,
-                modifier = Modifier
-                    .matchParentSize()
-                    .wrapContentSize(Alignment.CenterEnd, unbounded = true)
-                    .size(48.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Settings,
-                    contentDescription = stringResource(R.string.settings_title),
-                    modifier = Modifier.size(20.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
+        AsteriskStatusCardHeader(
+            action = { buttonModifier ->
+                IconButton(onClick = onSettings, modifier = buttonModifier) {
+                    Icon(
+                        imageVector = Icons.Rounded.Settings,
+                        contentDescription = stringResource(R.string.settings_title),
+                        modifier = Modifier.size(20.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            },
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Storage,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+            )
+            Text(
+                text = stringResource(R.string.settings_resource_files_overview),
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
         }
         Text(
             text = pluralStringResource(
@@ -175,28 +198,9 @@ internal fun ResourceOverviewCard(
         ) {
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
         }
-        Box(modifier = Modifier.align(Alignment.End)) {
-            TextButton(
-                onClick = { sourceMenuExpanded = true },
-                enabled = actionsEnabled && !updating,
-            ) {
-                Text(stringResource(R.string.settings_resource_files_source))
-                Spacer(Modifier.width(4.dp))
-                AsteriskDropdownAnchor(
-                    expanded = sourceMenuExpanded,
-                    onDismissRequest = { sourceMenuExpanded = false },
-                ) {
-                    sourceOptions.forEachIndexed { index, option ->
-                        AsteriskDropdownMenuItem(
-                            text = option,
-                            selected = index == safeSource,
-                            onClick = {
-                                sourceMenuExpanded = false
-                                onSourceChange(index)
-                            },
-                        )
-                    }
-                }
+        if (!inlineSource) {
+            Box(Modifier.align(Alignment.End)) {
+                sourceAction(if (wideContent) Modifier else Modifier.offset(x = 12.dp))
             }
         }
     }
@@ -298,12 +302,15 @@ internal fun ResourceFileCard(
     updateState: ResourceFileUpdateDisplayState = ResourceFileUpdateDisplayState.Idle,
     onUpdate: (() -> Unit)? = null,
     onRestore: (() -> Unit)? = null,
+    onModify: (() -> Unit)? = null,
     description: String? = null,
     actionsEnabled: Boolean = true,
+    inGrid: Boolean = false,
 ) {
     val actions = buildList {
         onUpdate?.let { add(ResourceMenuEntry(ResourceDisplayAction.Update, it)) }
         add(ResourceMenuEntry(ResourceDisplayAction.Replace, onReplace))
+        onModify?.let { add(ResourceMenuEntry(ResourceDisplayAction.Modify, it)) }
         onRestore?.let { add(ResourceMenuEntry(ResourceDisplayAction.Restore, it)) }
     }
     ResourceFileCardSurface(
@@ -314,6 +321,7 @@ internal fun ResourceFileCard(
         description = description,
         updateState = updateState,
         actionsEnabled = actionsEnabled,
+        inGrid = inGrid,
         actions = actions,
     )
 }
@@ -321,20 +329,24 @@ internal fun ResourceFileCard(
 @Composable
 internal fun CustomResourceFileCard(
     fileStatus: CustomResourceFileStatus,
+    referenceCount: Int,
     onUpdate: (CustomResourceFileState) -> Unit,
     onReplace: (CustomResourceFileState) -> Unit,
     onEdit: (CustomResourceFileState) -> Unit,
+    onPreview: (CustomResourceFileState) -> Unit,
     onModify: (CustomResourceFileState) -> Unit,
     onDelete: (CustomResourceFileState) -> Unit,
     modifier: Modifier = Modifier,
     updateState: ResourceFileUpdateDisplayState = ResourceFileUpdateDisplayState.Idle,
     actionsEnabled: Boolean = true,
+    inGrid: Boolean = false,
 ) {
     val file = fileStatus.file
     val callbacks = mapOf(
         ResourceDisplayAction.Update to { onUpdate(file) },
         ResourceDisplayAction.Replace to { onReplace(file) },
         ResourceDisplayAction.Edit to { onEdit(file) },
+        ResourceDisplayAction.Preview to { onPreview(file) },
         ResourceDisplayAction.Modify to { onModify(file) },
         ResourceDisplayAction.Delete to { onDelete(file) },
     )
@@ -342,6 +354,7 @@ internal fun CustomResourceFileCard(
         fileName = file.name,
         visualKind = ResourceVisualKind.Custom,
         status = fileStatus.status,
+        referenceCount = referenceCount,
         description = if (file.url.isBlank()) {
             stringResource(R.string.settings_resource_files_local_only)
         } else {
@@ -350,6 +363,7 @@ internal fun CustomResourceFileCard(
         modifier = modifier,
         updateState = updateState,
         actionsEnabled = actionsEnabled,
+        inGrid = inGrid,
         actions = customResourceDisplayActions(file).mapNotNull { action ->
             callbacks[action]?.let { callback -> ResourceMenuEntry(action, callback) }
         },
@@ -371,18 +385,41 @@ private fun ResourceFileCardSurface(
     actions: List<ResourceMenuEntry>,
     modifier: Modifier = Modifier,
     description: String? = null,
+    referenceCount: Int? = null,
+    inGrid: Boolean,
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
     val updatingDescription = stringResource(R.string.settings_resource_file_updating)
+    val primaryAction = if (actionsEnabled && updateState == ResourceFileUpdateDisplayState.Idle) {
+        actions.firstOrNull { it.action == ResourceDisplayAction.Modify }
+            ?: actions.firstOrNull { it.action == ResourceDisplayAction.Preview && status.exists }
+            ?: actions.firstOrNull { it.action == ResourceDisplayAction.Edit }
+    } else {
+        null
+    }
+    val clickModifier = if (primaryAction == null) {
+        Modifier
+    } else {
+        Modifier.clip(CardDefaults.shape).clickable(
+            onClickLabel = primaryAction.action.label(),
+            role = Role.Button,
+            onClick = primaryAction.onClick,
+        )
+    }
     Card(
-        modifier = modifier.fillMaxWidth().heightIn(min = 84.dp),
+        modifier = modifier.fillMaxWidth().heightIn(min = 84.dp).then(clickModifier),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = 84.dp)
-                .padding(start = 14.dp, end = 4.dp, top = 12.dp, bottom = 12.dp),
+                .padding(
+                    start = 14.dp,
+                    end = 4.dp,
+                    top = if (inGrid) 8.dp else 12.dp,
+                    bottom = if (inGrid) 8.dp else 12.dp,
+                ),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Surface(
@@ -402,7 +439,7 @@ private fun ResourceFileCardSurface(
                     text = fileName,
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
+                    maxLines = if (inGrid) 2 else 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 if (!description.isNullOrBlank()) {
@@ -414,15 +451,15 @@ private fun ResourceFileCardSurface(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                if (status.exists) {
+                if (status.exists || referenceCount != null) {
                     Text(
-                        text = status.sizeText(),
+                        text = status.sizeText(referenceCount),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    if (!status.isBundledCore) {
+                    if (status.exists && !status.isBundledCore) {
                         Text(
                             text = status.updatedAtText(),
                             style = MaterialTheme.typography.bodySmall,
@@ -514,6 +551,7 @@ private fun ResourceDisplayAction.icon(): ImageVector {
         ResourceDisplayAction.Replace -> Icons.Rounded.FileUpload
         ResourceDisplayAction.Restore -> Icons.Rounded.History
         ResourceDisplayAction.Edit -> Icons.Rounded.Edit
+        ResourceDisplayAction.Preview -> Icons.Rounded.Visibility
         ResourceDisplayAction.Modify -> Icons.Rounded.Code
         ResourceDisplayAction.Delete -> Icons.Rounded.Delete
     }
@@ -527,6 +565,7 @@ private fun ResourceDisplayAction.label(): String {
             ResourceDisplayAction.Replace -> R.string.common_replace
             ResourceDisplayAction.Restore -> R.string.common_restore
             ResourceDisplayAction.Edit -> R.string.common_edit
+            ResourceDisplayAction.Preview -> R.string.settings_resource_files_preview
             ResourceDisplayAction.Modify -> R.string.settings_resource_files_modify
             ResourceDisplayAction.Delete -> R.string.common_delete
         },
@@ -626,7 +665,11 @@ private fun ResourceFileStatus.updatedAtText(): String {
 }
 
 @Composable
-private fun ResourceFileStatus.sizeText(): String {
-    return stringResource(R.string.settings_resource_files_size)
-        .formatTemplate("size" to sizeBytes.toReadableBytes(maxUnit = ReadableByteUnit.MiB))
+private fun ResourceFileStatus.sizeText(referenceCount: Int?): String {
+    val size = if (exists) sizeBytes.toReadableBytes(maxUnit = ReadableByteUnit.MiB) else "—"
+    return if (referenceCount == null) {
+        stringResource(R.string.settings_resource_files_size).formatTemplate("size" to size)
+    } else {
+        stringResource(R.string.settings_resource_files_size_and_references, size, referenceCount)
+    }
 }
