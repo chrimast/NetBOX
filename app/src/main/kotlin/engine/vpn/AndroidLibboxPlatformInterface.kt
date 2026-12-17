@@ -331,6 +331,8 @@ internal class AndroidLibboxPlatformInterface(
     }
 
     override fun underNetworkExtension(): Boolean = false
+    // beta.1 rejects `loopback_address` only for App Store builds; NetBOX ships as a plain APK.
+    override fun underAppStore(): Boolean = false
     override fun includeAllNetworks(): Boolean = false
     override fun clearDNSCache() = Unit
     override fun localDNSTransport(): LocalDNSTransport = AndroidLocalDnsTransport(service.applicationContext)

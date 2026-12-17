@@ -9,15 +9,15 @@
 | 仓库 | GitHub fork 自 | 用途 |
 |---|---|---|
 | [chrimast/NetBOX](https://github.com/chrimast/NetBOX)（`feat/netbox`） | [Asterisk4Magisk/AsteriskBOX](https://github.com/Asterisk4Magisk/AsteriskBOX) | Android 客户端和 APK 打包。 |
-| [chrimast/SingBoxOverlay](https://github.com/chrimast/SingBoxOverlay) | 独立私有仓库 | 维护共用客户端协议源码，检查上游兼容性。 |
-| [chrimast/AndroidLibBoxLite](https://github.com/chrimast/AndroidLibBoxLite)（`feat/xhttp-overlay`） | [Asterisk4Magisk/AndroidLibBoxLite](https://github.com/Asterisk4Magisk/AndroidLibBoxLite) | 为 NetBOX 构建带 XHTTP、VLESS encryption 和 Reality 扩展的 `libbox.so` 与 ROOT CLI，两者使用同一份核心。 |
+| [chrimast/SingBoxOverlay](https://github.com/chrimast/SingBoxOverlay) | 独立私有仓库 | 维护共用客户端协议叠层和内核构建，跟随 reF1nd 标签，用同一个版本钉同时构建 NetBOX 的 `libbox.aar` 和 NetSBX 的 `sing-box` 内核。 |
+| [chrimast/AndroidLibBoxLite](https://github.com/chrimast/AndroidLibBoxLite)（`feat/xhttp-overlay`） | [Asterisk4Magisk/AndroidLibBoxLite](https://github.com/Asterisk4Magisk/AndroidLibBoxLite) | 原先构建 `libbox.so` 和 ROOT CLI 的位置。构建已搬到 SingBoxOverlay 的 `netbox/`，这个 fork 留作历史和上游对照。 |
 | [chrimast/NetSBX](https://github.com/chrimast/NetSBX) | *不是 GitHub fork* | Magisk 姊妹产品（`id=NetSBX`）。共享 reF1nd 基础和客户端协议扩展，单独构建 `sing-box` 和 `netsbxctl`。 |
 
-### 更新共用叠层
+### 更新共用内核
 
-SingBoxOverlay 检查 reF1nd 的新标签，协议测试通过后上传 `verified-overlay-candidate`。有权限的维护者可从 Actions 下载，也可在叠层仓库运行 `python3 verify.py --latest --output candidate`。采用前先核对候选的 `PIN` 和源码差异。
+SingBoxOverlay 每天检查 reF1nd 的新标签。叠层能干净应用并通过协议测试的标签，会发布成内核 Release（`kernel-<reF1nd 标签>`），附 NetBOX 的 `libbox.aar`、NetSBX 的 `sing-box` 内核和 `SHA256SUMS`。出现冲突或测试失败时任务报错，不发布任何产物。冲突的标签要人工核对差异后合并进 `overlay/`。
 
-NetBOX 通过 AndroidLibBoxLite 使用共用叠层。将审查通过的客户端文件纳入 AndroidLibBoxLite 的 `third_party/sing-box-sbx/`，同步内核版本并保留 Android 专用补丁。在 AndroidLibBoxLite 运行 `python3 scripts/build_shared.py --arch arm64 --output libbox.aar`，将产物放入 NetBOX 的 `app/libs/libbox.aar`，再跑 NetBOX 测试和 Release 构建。两个产品目前都从各自仓库里的叠层副本构建，定时检查只生成候选。
+NetBOX 使用 Release 里的产物。将 `libbox.aar` 放到 `app/libs/libbox.aar`，先用 `SHA256SUMS` 核对 SHA-256，再跑 NetBOX 测试和 Release 构建。自行构建 AAR 时，在 SingBoxOverlay 运行 `python3 netbox/scripts/build_shared.py --arch arm64 --output libbox.aar`。
 
 [NetBOX `v1.2.2-netbox.2` 发布页](https://github.com/chrimast/NetBOX/releases/tag/v1.2.2-netbox.2) 提供对应的 arm64 AAR 和内核源码。构建该版本无需访问私有叠层仓库。
 

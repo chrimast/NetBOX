@@ -9,15 +9,15 @@ Android sing-box client based on [AsteriskBOX](https://github.com/Asterisk4Magis
 | Repository | GitHub fork of | Why it exists |
 |---|---|---|
 | [chrimast/NetBOX](https://github.com/chrimast/NetBOX) (`feat/netbox`) | [Asterisk4Magisk/AsteriskBOX](https://github.com/Asterisk4Magisk/AsteriskBOX) | Android app and APK packaging. |
-| [chrimast/SingBoxOverlay](https://github.com/chrimast/SingBoxOverlay) | Standalone private repository | Shared client protocol code and upstream compatibility checks. |
-| [chrimast/AndroidLibBoxLite](https://github.com/chrimast/AndroidLibBoxLite) (`feat/xhttp-overlay`) | [Asterisk4Magisk/AndroidLibBoxLite](https://github.com/Asterisk4Magisk/AndroidLibBoxLite) | Builds `libbox.so` and the ROOT CLI on the same core with the XHTTP, VLESS encryption, and Reality client extensions. |
+| [chrimast/SingBoxOverlay](https://github.com/chrimast/SingBoxOverlay) | Standalone private repository | Shared client protocol overlay and kernel builds. It follows reF1nd tags and builds the NetBOX `libbox.aar` and the NetSBX `sing-box` core from one pin. |
+| [chrimast/AndroidLibBoxLite](https://github.com/chrimast/AndroidLibBoxLite) (`feat/xhttp-overlay`) | [Asterisk4Magisk/AndroidLibBoxLite](https://github.com/Asterisk4Magisk/AndroidLibBoxLite) | Previous home of the `libbox.so` and ROOT CLI build. The build now lives in SingBoxOverlay `netbox/`; this fork stays as the history and the upstream reference. |
 | [chrimast/NetSBX](https://github.com/chrimast/NetSBX) | *(not a GitHub fork)* | Magisk sister product (`id=NetSBX`). Shares the reF1nd base and client protocol extensions, with separate `sing-box` and `netsbxctl` builds. |
 
-### Updating the shared overlay
+### Updating the shared kernel
 
-SingBoxOverlay checks new reF1nd tags and uploads `verified-overlay-candidate` after the protocol tests pass. Maintainers with access can download it from Actions or run `python3 verify.py --latest --output candidate` in the overlay checkout. Review the candidate `PIN` and source diff before adopting it.
+SingBoxOverlay checks new reF1nd tags every day. A tag whose overlay applies cleanly and passes the protocol tests becomes a kernel release (`kernel-<reF1nd tag>`) that carries the NetBOX `libbox.aar`, the NetSBX `sing-box` core and `SHA256SUMS`. A conflict or a failed test fails the job and publishes nothing. Review the diff of a conflicting tag by hand and merge it into `overlay/`.
 
-NetBOX consumes the overlay through AndroidLibBoxLite. Import the reviewed client files into its `third_party/sing-box-sbx/`, align its core pins, and retain its Android-specific patches. Build the arm64 AAR with `python3 scripts/build_shared.py --arch arm64 --output libbox.aar` in AndroidLibBoxLite. Put the result at `app/libs/libbox.aar` and run NetBOX tests and the release build. Both products currently build from their own checked-in overlay copies. The shared check neither changes their pins nor publishes their binaries.
+NetBOX consumes the release asset. Put `libbox.aar` at `app/libs/libbox.aar`, check its SHA-256 against `SHA256SUMS`, then run the NetBOX tests and the release build. To build the AAR yourself, run `python3 netbox/scripts/build_shared.py --arch arm64 --output libbox.aar` in SingBoxOverlay.
 
 For NetBOX `v1.2.2-netbox.2`, the [release](https://github.com/chrimast/NetBOX/releases/tag/v1.2.2-netbox.2) includes the matching arm64 AAR and core source. Building that release does not require access to the private overlay repository.
 
