@@ -17,7 +17,7 @@ Android sing-box client based on [AsteriskBOX](https://github.com/Asterisk4Magis
 
 SingBoxOverlay checks new reF1nd tags every day. A tag whose overlay applies cleanly and passes the protocol tests becomes a kernel release (`kernel-<reF1nd tag>`) that carries the NetBOX `libbox.aar`, the NetSBX `sing-box` core and `SHA256SUMS`. A conflict or a failed test fails the job and publishes nothing. Review the diff of a conflicting tag by hand and merge it into `overlay/`.
 
-NetBOX consumes the release asset. Put `libbox.aar` at `app/libs/libbox.aar`, check its SHA-256 against `SHA256SUMS`, then run the NetBOX tests and the release build. To build the AAR yourself, run `python3 netbox/scripts/build_shared.py --arch arm64 --output libbox.aar` in SingBoxOverlay.
+NetBOX pins the AAR in `app/libs/libbox.pin` (a public release URL on this repository and its SHA-256). Run `sh scripts/fetch-libbox.sh` to download and verify it; CI does the same, so it needs no token for the private SingBoxOverlay. To move to a new kernel, build or take `libbox.aar` from the SingBoxOverlay release, attach it to a NetBOX release, and update the two lines of `libbox.pin`. To build the AAR yourself, run `python3 netbox/scripts/build_shared.py --arch arm64 --output libbox.aar` in SingBoxOverlay.
 
 For NetBOX `v1.2.2-netbox.2`, the [release](https://github.com/chrimast/NetBOX/releases/tag/v1.2.2-netbox.2) includes the matching arm64 AAR and core source. Building that release does not require access to the private overlay repository.
 
@@ -117,7 +117,7 @@ On macOS or Linux:
 ./gradlew assembleDebug
 ```
 
-For this release, place the custom arm64 AndroidLibBoxLite AAR at `app/libs/libbox.aar` before running Gradle. The build compiles the native submodules and produces the arm64 APK.
+Before running Gradle, run `sh scripts/fetch-libbox.sh` to download the pinned custom arm64 AAR to `app/libs/libbox.aar`. The build compiles the native submodules and produces the arm64 APK.
 
 Debug builds carry the application id `org.asterisk.zcc.abox.debug` and a DEV-badged launcher icon (`app/src/debug/res`), so a debug build installs alongside a release build.
 

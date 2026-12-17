@@ -17,7 +17,7 @@
 
 SingBoxOverlay 每天检查 reF1nd 的新标签。叠层能干净应用并通过协议测试的标签，会发布成内核 Release（`kernel-<reF1nd 标签>`），附 NetBOX 的 `libbox.aar`、NetSBX 的 `sing-box` 内核和 `SHA256SUMS`。出现冲突或测试失败时任务报错，不发布任何产物。冲突的标签要人工核对差异后合并进 `overlay/`。
 
-NetBOX 使用 Release 里的产物。将 `libbox.aar` 放到 `app/libs/libbox.aar`，先用 `SHA256SUMS` 核对 SHA-256，再跑 NetBOX 测试和 Release 构建。自行构建 AAR 时，在 SingBoxOverlay 运行 `python3 netbox/scripts/build_shared.py --arch arm64 --output libbox.aar`。
+NetBOX 把 AAR 固定在 `app/libs/libbox.pin`（本仓公开 Release 的地址和 SHA-256）。运行 `sh scripts/fetch-libbox.sh` 即可下载并校验；CI 也这样做，所以不需要读取私有仓库 SingBoxOverlay 的令牌。升级内核时，从 SingBoxOverlay 的 Release 取 `libbox.aar`，附到 NetBOX 的 Release，再改 `libbox.pin` 的两行。自行构建 AAR 时，在 SingBoxOverlay 运行 `python3 netbox/scripts/build_shared.py --arch arm64 --output libbox.aar`。
 
 [NetBOX `v1.2.2-netbox.2` 发布页](https://github.com/chrimast/NetBOX/releases/tag/v1.2.2-netbox.2) 提供对应的 arm64 AAR 和内核源码。构建该版本无需访问私有叠层仓库。
 
@@ -117,7 +117,7 @@ macOS 或 Linux：
 ./gradlew assembleDebug
 ```
 
-构建此版本前，请将定制的 arm64 AndroidLibBoxLite AAR 放到 `app/libs/libbox.aar`。Gradle 会编译原生子模块并生成 arm64 APK。
+构建前先运行 `sh scripts/fetch-libbox.sh`，把固定版本的定制 arm64 AAR 下载到 `app/libs/libbox.aar`。Gradle 会编译原生子模块并生成 arm64 APK。
 
 debug 版本使用 application id `org.asterisk.zcc.abox.debug`，并使用带 DEV 横幅的启动图标（`app/src/debug/res`），因此可以和 release 版本同时安装。
 

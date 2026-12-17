@@ -162,7 +162,7 @@ dependencies {
     // Remote rule-set options and XHTTP require the matching NetBOX overlay.
     val localLibbox = layout.projectDirectory.file("libs/libbox.aar").asFile
     check(localLibbox.isFile) {
-        "Build libbox.aar from chrimast/SingBoxOverlay (netbox/scripts/build_shared.py) or take it from its kernel release, and place it at app/libs/libbox.aar"
+        "Run `sh scripts/fetch-libbox.sh` to download the pinned app/libs/libbox.aar (app/libs/libbox.pin), or build it from chrimast/SingBoxOverlay (netbox/scripts/build_shared.py)"
     }
     implementation(files(localLibbox))
     implementation(libs.ktor.http)

@@ -175,6 +175,9 @@ jobs:
             exit 1
           fi
 
+      - name: Fetch libbox.aar
+        run: sh scripts/fetch-libbox.sh
+
       - name: Build release APKs
         run: ./gradlew --no-daemon :app:assembleRelease
 
